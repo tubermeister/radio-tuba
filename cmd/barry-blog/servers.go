@@ -69,7 +69,11 @@ func serve(ctx context.Context, cfg config, public, voice http.Handler, logger *
 		}()
 
 	case "PROD":
-		listenProd(ctx, cfg, siteServer, logger)
+		prodServer, err := listenProd(ctx, cfg, siteServer, logger)
+		if err != nil {
+			return err
+		}
+		logger.Info("starting production server on:", "address", prodServer.Addr)
 	default:
 		return fmt.Errorf("PLATFORM must be DEV or PROD", nil)
 	}
@@ -85,22 +89,7 @@ func serve(ctx context.Context, cfg config, public, voice http.Handler, logger *
 	<-ctx.Done()
 	logger.Info("shutting down")
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := siteServer.Shutdown(shutdownCtx); err != nil {
-		logger.Error("site server forcefully shut down", "error", err)
-	}
-	if redirectServer != nil {
-		if err := redirectServer.Shutdown(shutdownCtx); err != nil {
-			logger.Error("redirect server forcefully shut down", "error", err)
-		}
-	}
-
-	if err := privateServer.Shutdown(shutdownCtx); err != nil {
-		logger.Error("private server forcefully shut down", "error", err)
-	}
-
+	shutdown(logger, siteServer, privateServer, redirectServer)
 	return nil
 }
 
@@ -154,7 +143,7 @@ func listenProd(ctx context.Context, cfg config, siteServer *http.Server, logger
 	if err := magic.ManageAsync(ctx, domains); err != nil {
 		return siteServer, fmt.Errorf("couldn't start certificate management", err)
 	}
-	return siteServer, nil
+	return redirectServer, nil
 }
 
 // redirectToHTTPS sends every request to the same path over HTTPS: on the
@@ -178,6 +167,14 @@ func redirectToHTTPS(domains []string) http.Handler {
 // shutdown gives every server 5 seconds, together, to finish. A nil one
 // (DEV has no redirect server) is skipped.
 func shutdown(logger *slog.Logger, servers ...*http.Server) {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, srv := range servers {
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("site server forcefuly shut down", "error", err)
+		}
+	}
 
 }
 
