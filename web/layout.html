@@ -1,0 +1,65 @@
+{{define "layout"}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Radio Barry</title>
+    <link rel="icon" href="/static/favicon/favicon.ico">
+    <link rel="alternate" type="application/rss+xml" title="The Blog of Barry" href="/feed.xml">
+    {{/* No whitespace inside <style>: the CSP hash covers these exact bytes. */}}
+    <style>{{template "style.css"}}</style>
+    {{/* The player's script. A file of its own, not inline: html/template
+         strips comments from inline scripts, so a hash of the file would
+         never match what's served. The CSP's default-src 'self' already
+         allows it. defer runs it once the page below has been read, so the
+         footer's elements exist by then. */}}
+    <script src="/static/radio.js" defer></script>
+    {{/* htmx makes links on this site swap in the new page's <main>
+         instead of loading a whole new page, so the footer, and the music,
+         carries on. htmx 2.0.4, from npm, checksum checked. The config:
+         no inline <style> (the CSP would refuse it); no running code from
+         attributes (nothing here needs it); and show error pages, like the
+         404, instead of ignoring the click (htmx's default for 4xx/5xx). */}}
+    <meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false, "responseHandling": [{"code": "204", "swap": false}, {"code": "...", "swap": true}]}'>
+    <script src="/static/htmx-2.0.4.min.js" defer></script>
+</head>
+{{/* hx-boost: every link to this site fetches its page in the background.
+     hx-select and hx-target: take that page's <main> and put it in place
+     of this one; the header and footer stay. show:window:top scrolls to
+     the top, as a normal page load would. Without JavaScript, links work
+     as ordinary links. */}}
+<body hx-boost="true" hx-select="main" hx-target="main" hx-swap="outerHTML show:window:top">
+    <header>
+        <nav>
+            <a href="/" class="logo">Radio Barry</a>
+        </nav>
+    </header>
+
+    {{/* hx-history-elt: the Back button restores only <main>, so it never
+         replaces the footer that radio.js is attached to. */}}
+    <main hx-history-elt>
+        {{template "content" .}}
+    </main>
+
+    {{/* The radio, on every page. No <audio controls>: the browser's own
+         player has a scrub bar and a pause button, and a radio has neither.
+         radio.js plays the stream itself and drives these controls. The
+         art frame keeps the photo's space even before it arrives, so
+         nothing beside it jumps. */}}
+    <footer class="player">
+        <div class="player-art"><img id="art" alt="" hidden></div>
+        <button id="tune" class="btn" type="button">Listen</button>
+        <p class="player-info">
+            <span class="player-label">Now playing</span>
+            <span id="now-playing">…</span>
+            <span id="radio-status" aria-live="polite"></span>
+        </p>
+        <label id="volume-control">Volume
+            <input id="volume" type="range" min="0" max="1" step="0.05" value="1">
+        </label>
+    </footer>
+    
+</body>
+</html>
+{{end}}
