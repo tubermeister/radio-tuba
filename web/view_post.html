@@ -1,0 +1,18 @@
+{{define "title"}}{{.Post.Title}} · Radio Barry{{end}}
+{{define "content"}}
+<article class="post-detail">
+    <header>
+        <h1>{{.Post.Title}}</h1>
+        <time datetime="{{.Post.CreatedAt.Format "2006-01-02"}}">{{.Post.CreatedAt.Format "January 02, 2006"}}</time>
+    </header>
+        
+
+    <div class="post-content">
+        {{.HTMLBody}}
+    </div>
+
+    <footer>
+        <a href="/" class="back-link">&larr; Back to all posts</a>
+    </footer>
+</article>
+{{end}}

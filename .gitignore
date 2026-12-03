@@ -30,5 +30,35 @@ go.work.sum
 .env
 
 # Editor/IDE
-# .idea/
-# .vscode/
+.idea/
+.vscode/
+
+
+/radio-data/
+
+
+.DS_Store
+
+/barry-blog
+/voice
+/main
+/out
+
+# Audio and images anywhere else in the project.
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.m4a
+*.aac
+*.jpg
+*.jpeg
+
+# Kept on this machine only: the voice panel, and the post-loading benchmarks
+# with their results.
+
+/internal/blog/posts_bench_test.go
+/bench-results/
+
+# blog posts stay on this machine and the VPS, out of git
+/web/content/posts/

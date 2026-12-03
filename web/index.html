@@ -1,0 +1,30 @@
+{{define "content"}}
+<section class="post-list">
+    <h2 class="section-title">Blog posts</h2>
+
+    
+    
+    {{range .Posts}}
+    <article class="post-item">
+        <header>
+            <h2><a href="/posts/{{.Post.Slug}}">{{.Post.Title}}</a></h2>
+            <time datetime="{{.Post.CreatedAt.Format "2006-01-02"}}">{{if .Post.Pinned}}<span class="pinned">Pinned · </span>{{end}}{{.Post.CreatedAt.Format "January 02, 2006"}}</time>
+        </header>
+    </article>
+    {{else}}
+    <div class="empty-state">
+        <p>No posts found.</p>
+    </div>
+    {{end}}
+
+    <nav class="pagination">
+        {{if gt .PrevPage 0}}
+            <a rel="prev" href="/?page={{.PrevPage}}" class="btn">← Newer</a>
+        {{end}}
+        
+        {{if gt .NextPage 0}}
+            <a rel="next" href="/?page={{.NextPage}}" class="btn">Older →</a>
+        {{end}}
+    </nav>
+</section>
+{{end}}
