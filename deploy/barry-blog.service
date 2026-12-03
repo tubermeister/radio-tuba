@@ -1,0 +1,17 @@
+[Unit]
+Description=Barry Blog
+Requires=barry-blog.socket
+After=network.target barry-blog.socket
+
+[Service]
+User=barryblog
+Group=barryblog
+WorkingDirectory=/home/barryblog/barry-blog
+ExecStart=/home/barryblog/barry-blog/out
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

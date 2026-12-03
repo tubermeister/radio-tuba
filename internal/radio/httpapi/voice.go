@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -9,62 +11,78 @@ import (
 	"radio-tuba/internal/radio/audio"
 )
 
-type VoiceServer struct {
+type Voice struct {
 	MaxBytes    int
 	MaxDuration time.Duration
 	Logger      *slog.Logger
 	Say         func(mp3 []byte) bool
 }
 
-func (vs *VoiceServer) Private() http.Handler {
-	if vs.Logger == nil {
-		vs.Logger = slog.Default() // calling Info on a nil *slog.Logger panics
+func (v *Voice) Handler() http.Handler {
+	if v.Logger == nil {
+		v.Logger = slog.Default() // calling Info on a nil *slog.Logger panics
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /voice", vs.voice)
-	return securityHeaders(mux)
+	mux.HandleFunc("POST /voice", v.voice)
+	return mux
 }
 
-func (vs *VoiceServer) voice(w http.ResponseWriter, r *http.Request) {
+func (v *Voice) voice(w http.ResponseWriter, r *http.Request) {
 
-	reqCap := vs.MaxBytes // this is about not letting a request fill up memory
-
-	capped := http.MaxBytesReader(w, r.Body, int64(reqCap))
+	// read entire note before doing anything with it
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(v.MaxBytes)))
+	if err != nil {
+		// Past the limit, the error is a *http.MaxBytesError. errors.As looks
+		// for one (through any wrapping) and, if it finds it, sets tooBig.
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			v.Logger.Warn("voice note too big", "limit", tooBig.Limit)
+			http.Error(w, "voice note too big", http.StatusRequestEntityTooLarge)
+			return
+		}
+		v.Logger.Warn("couldn't read the voice note", "error", err)
+		http.Error(w, "couldn't read the voice note", http.StatusBadRequest)
+		return
+	}
 
 	// try and decode the wav, theoretically the post body should be wav, as my mac has already converted the raw audio and wrapped it before posting.
-	wav, err := audio.DecodeWAV(capped)
+	wav, err := audio.DecodeWAV(bytes.NewReader(body))
 	if err != nil {
-		vs.Logger.Error("couldn't decode the wav", "error:", err)
-		http.Error(w, "400 - couldn't decode the wav", http.StatusBadRequest)
+		v.Logger.Warn("couldn't decode the voice note", "error", err)
+		http.Error(w, "couldn't decode the WAV", http.StatusBadRequest)
 		return
-
 	}
+	// measure the length of the note before encoding so if it's too long
+	// don't have to start ffmpeg
+	samples, err := io.ReadAll(wav.Data)
+	if err != nil {
+		v.Logger.Warn("couldn't read the voice note's samples", "error", err)
+		http.Error(w, "couldn't decode the WAV", http.StatusBadRequest)
+		return
+	}
+	if length := wav.Duration(len(samples)); length > v.MaxDuration {
+		v.Logger.Warn("voice note too long", "length", length, "max", v.MaxDuration)
+		http.Error(w, "voice note too long", http.StatusRequestEntityTooLarge)
+		return
+	}
+	// put the data back as have read it i.e. consumed it
+	wav.Data = bytes.NewReader(samples)
+
 	buf := bytes.Buffer{}
 	err = audio.EncodeMP3(r.Context(), wav, &buf)
 	if err != nil {
-		vs.Logger.Error("couldn't encode the wav", "error:", err)
-		http.Error(w, "500 - couldn't encode the wav", http.StatusInternalServerError)
+		v.Logger.Error("couldn't encode the voice note", "error", err)
+		http.Error(w, "couldn't encode the WAV", http.StatusInternalServerError)
 		return
 	}
 
-	voicenoteDuration := time.Duration(buf.Len()) * time.Second / ((audio.Bitrate) / 8)
-
-	if voicenoteDuration > vs.MaxDuration {
-		vs.Logger.Error("too large a voicenote ", "error:", err)
-
-		http.Error(w, "413 - too large a voicenote ", http.StatusRequestEntityTooLarge)
-		return
-	}
-
-	accepted := vs.Say(buf.Bytes())
+	accepted := v.Say(buf.Bytes())
 	if !accepted {
-		vs.Logger.Error("couldn't play the voicenote", "error:", err)
-
-		http.Error(w, "429 - couldn't play the voice note, too many queued", http.StatusTooManyRequests)
+		v.Logger.Warn("too many voice notes waiting to play")
+		http.Error(w, "too many voice notes waiting to play; try again after this song", http.StatusTooManyRequests)
 		return
 	}
 
 	w.WriteHeader(http.StatusAccepted)
-
 }

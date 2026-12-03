@@ -53,3 +53,12 @@ go.work.sum
 *.aac
 *.jpg
 *.jpeg
+
+# Kept on this machine only: the voice panel, and the post-loading benchmarks
+# with their results.
+
+/internal/blog/posts_bench_test.go
+/bench-results/
+
+# blog posts stay on this machine and the VPS, out of git
+/web/content/posts/

@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,7 +65,7 @@ func testSongs(t *testing.T, n, seconds int) []library.Song {
 		if err := os.WriteFile(path, wav, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		songs = append(songs, library.Song{Title: fmt.Sprintf("song %d", i+1), FileName: path})
+		songs = append(songs, library.Song{Title: fmt.Sprintf("song %d", i+1), Path: path})
 	}
 	return songs
 }
@@ -74,13 +76,14 @@ func newQueue(songs []library.Song) *queue.Queue {
 
 func TestRunChecksSettings(t *testing.T) {
 	publish := func([]byte) {}
+
 	tests := []struct {
 		name string
-		p    Playout
+		p    *Playout
 	}{
-		{"no BytesPerSecond", Playout{ChunkSize: 4096, Publish: publish}},
-		{"no ChunkSize", Playout{BytesPerSecond: 16000, Publish: publish}},
-		{"no Publish", Playout{BytesPerSecond: 16000, ChunkSize: 4096}},
+		{"no BytesPerSecond", &Playout{ChunkSize: 4096, Publish: publish}},
+		{"no ChunkSize", &Playout{BytesPerSecond: 16000, Publish: publish}},
+		{"no Publish", &Playout{BytesPerSecond: 16000, ChunkSize: 4096}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -91,12 +94,58 @@ func TestRunChecksSettings(t *testing.T) {
 	}
 }
 
+// A Playout made without a constructor takes voice notes, one waiting at a
+// time, even when two arrive at once from different goroutines.
+func TestSayHoldsOneNote(t *testing.T) {
+	p := &Playout{}
+	var wg sync.WaitGroup
+	var accepted atomic.Int32
+	for range 2 {
+		wg.Go(func() {
+			if p.Say([]byte("note")) {
+				accepted.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if got := accepted.Load(); got != 1 {
+		t.Errorf("%d voice notes accepted, want 1", got)
+	}
+}
+
+// A note handed to Say plays before the next song, announced as being from
+// the host, and once it has played, Say takes the next one.
+func TestRunPlaysVoiceNote(t *testing.T) {
+	var announced []string
+	var played []byte
+	p := &Playout{
+		Queue:          newQueue(nil), // no songs: Run stops once the note has played
+		BytesPerSecond: 1_000_000,
+		ChunkSize:      4096,
+		Logger:         quiet,
+		Publish:        func(chunk []byte) { played = append(played, chunk...) },
+		Announce:       func(np NowPlaying) { announced = append(announced, np.Song.Title) },
+	}
+	if !p.Say([]byte("hello")) {
+		t.Fatal("Say refused the first note")
+	}
+	if err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "no songs") {
+		t.Fatalf("Run = %v; want the no-songs error", err)
+	}
+	if string(played) != "hello" || len(announced) != 1 || announced[0] != "A note from the host" {
+		t.Errorf("played %q, announced %q; want the note, announced once as from the host", played, announced)
+	}
+	if !p.Say([]byte("again")) {
+		t.Error("Say refused a note after the first had played")
+	}
+}
+
 // The encoder's error has to reach Run through the channel, and Run must
 // return it instead of waiting forever for a song that will never come.
 func TestRunStopsOnEmptyQueue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	p := &Playout{In: newQueue(nil), BytesPerSecond: 16000, ChunkSize: 4096, Publish: func([]byte) {}}
+	p := &Playout{Queue: newQueue(nil), BytesPerSecond: 16000, ChunkSize: 4096, Publish: func([]byte) {}}
 
 	err := p.Run(ctx)
 	if err == nil || !strings.Contains(err.Error(), "no songs") {
@@ -130,7 +179,7 @@ func TestRunHasNoGapBetweenSongs(t *testing.T) {
 	var titles []string
 	var lastOfFirst, firstOfSecond time.Time
 	p := &Playout{
-		In:             newQueue(songs),
+		Queue:          newQueue(songs),
 		BytesPerSecond: bps,
 		ChunkSize:      4096,
 		Logger:         quiet,
@@ -173,13 +222,13 @@ func TestRunHasNoGapBetweenSongs(t *testing.T) {
 func TestRunSkipsBrokenSongs(t *testing.T) {
 	requireFFmpeg(t)
 	good := testSongs(t, 1, 2)[0]
-	broken := library.Song{Title: "missing", FileName: filepath.Join(t.TempDir(), "missing.wav")}
+	broken := library.Song{Title: "missing", Path: filepath.Join(t.TempDir(), "missing.wav")}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var titles []string
 	p := &Playout{
-		In:             newQueue([]library.Song{good, broken}),
+		Queue:          newQueue([]library.Song{good, broken}),
 		BytesPerSecond: 1_000_000,
 		ChunkSize:      4096,
 		Logger:         quiet,
@@ -207,7 +256,7 @@ func TestRunSkipsBrokenSongs(t *testing.T) {
 // same pace as music. Here the only song is missing, so the encoder never
 // has one to hand over (and no ffmpeg is needed).
 func TestRunPlaysSilenceWhileSongsFail(t *testing.T) {
-	missing := library.Song{Title: "missing", FileName: filepath.Join(t.TempDir(), "missing.wav")}
+	missing := library.Song{Title: "missing", Path: filepath.Join(t.TempDir(), "missing.wav")}
 	// Any bytes will do: playout never looks inside them. 1,600 bytes at
 	// 16,000 bytes a second is a tenth of a second.
 	silence := bytes.Repeat([]byte("."), 1600)
@@ -220,7 +269,7 @@ func TestRunPlaysSilenceWhileSongsFail(t *testing.T) {
 	var played [][]byte
 	var lastPlayed time.Time
 	p := &Playout{
-		In:             newQueue([]library.Song{missing}),
+		Queue:          newQueue([]library.Song{missing}),
 		BytesPerSecond: 16000,
 		ChunkSize:      4096,
 		Silence:        silence,
@@ -274,7 +323,7 @@ func TestRunPlaysSilenceUntilASongIsReady(t *testing.T) {
 	var announced bool
 	var song []byte // everything published after the first announcement
 	p := &Playout{
-		In:             newQueue(songs),
+		Queue:          newQueue(songs),
 		BytesPerSecond: 160_000, // ten times real speed, to keep the test short
 		ChunkSize:      4096,
 		Silence:        silence,

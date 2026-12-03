@@ -6,14 +6,11 @@ import (
 	"radio-tuba/internal/radio/library"
 )
 
-// Queue hands out songs in a shuffled order: every song once per round, then
-// a fresh shuffle. A song never plays twice in a row, even across rounds.
-
 type Queue struct {
 	songs []library.Song
 	order []int // a shuffled list of indexes into songs
 	next  int   // position in order of the song to play next
-	last  int   // index of the song that played last; -1 before the first
+	last  int   // index of the song that played last, -1 before the first
 	rng   *rand.Rand
 }
 
@@ -29,7 +26,7 @@ func New(songs []library.Song, rng *rand.Rand) *Queue {
 	for i := range q.order {
 		q.order[i] = i
 	}
-	// Start as if a round has just ended, so the first Next shuffles.
+	// start as if a round has just ended, so the first Next shuffles.
 	q.next = len(q.order)
 	return q
 }
@@ -41,22 +38,22 @@ func (q *Queue) Next() (library.Song, bool) {
 		return library.Song{}, false
 	}
 
-	// End of a round: shuffle for the next one.
+	// end of a round so shuffle for the next one.
 	if q.next == len(q.order) {
 		q.rng.Shuffle(len(q.order), func(i, j int) {
 			q.order[i], q.order[j] = q.order[j], q.order[i]
 		})
+		// doesn't really matter here but extra logic to make sure that a fresh
+		// shuffle doesn't start with tthe song that just finished
 
-		// A fresh shuffle can start with the song that just finished. Swap it
-		// to the end of the round so it doesn't play twice in a row.
 		if len(q.order) > 1 && q.order[0] == q.last {
-			last := len(q.order) - 1
-			q.order[0], q.order[last] = q.order[last], q.order[0]
+			end := len(q.order) - 1
+			q.order[0], q.order[end] = q.order[end], q.order[0]
 		}
 		q.next = 0
 	}
 
-	// Remember this song, so the next shuffle can avoid repeating it.
+	// remember this song so the next shuffle can avoid repeating it.
 	q.last = q.order[q.next]
 	q.next++
 	return q.songs[q.last], true

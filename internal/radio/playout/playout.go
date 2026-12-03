@@ -9,39 +9,34 @@ import (
 	"radio-tuba/internal/radio/audio"
 	"radio-tuba/internal/radio/library"
 	"radio-tuba/internal/radio/queue"
+	"sync"
 	"time"
 )
 
-// playout is the key part of the station and the clock. It reads bytes from files and releases them at real-time
-// speed. It will keep going even if there are no listeners
-
-// we need a max lag such that it doesn't fall behind real time too much
-const maxLag = 2 * time.Second
+const maxLag = 2 * time.Second // the maximum duration a listener can fall behind real time)
 
 type NowPlaying struct {
 	Song    library.Song
-	Started time.Time `json:"started"`
+	Started time.Time
 }
 
-// playout needs a collection of file names representing the songs coming in, and it needs somewhere
+// Playout needs a collection of file names representing the songs coming in, and it needs somewhere
 // to put what it spits out. Publish is where the music goes, and it sends metadata on the current
 // song to the browser. But it doesn't need to know where its output is going
 type Playout struct {
-	In       *queue.Queue
-	Voice    chan []byte
+	Queue    *queue.Queue
 	Publish  func(chunk []byte)
 	Announce func(np NowPlaying)
 
 	BytesPerSecond int // mp3 requires 16,000
 	ChunkSize      int // doesn't matter too much, something reasonable like 4096 is fine
 
-	// Silence plays whenever no song is ready, so listeners always have
-	// something to hear: at startup while the first song encodes, or while
-	// songs keep failing. It must be one complete station-format MP3, like
-	// audio.Silence makes, and it's always played whole.
-	Silence []byte
+	Silence []byte // silence plays whenever no song is ready so listeners always have something to hear
 
 	Logger *slog.Logger
+
+	note []byte     // the voice note waiting to play
+	mu   sync.Mutex // need to guard the voice note
 }
 
 // prepared is a song that has been encoded and is ready to play.
@@ -50,16 +45,27 @@ type prepared struct {
 	mp3  []byte
 }
 
-// this gets bytes straight from the voice handler, which handles the /voice http request and
-// gives them to playout's voice channel
+// this gets bytes straight from the voice handler, which handles the /voice http request
 func (p *Playout) Say(mp3 []byte) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-	select {
-	case p.Voice <- mp3:
-		return true
-	default:
-		return false
+	if p.note != nil {
+		return false // one is already waiting
 	}
+	p.note = mp3
+	return true
+
+}
+
+// takeNote returns the voice note waiting to play, or nil if there isn't
+// one, and empties the slot so that Say can accept the next.
+func (p *Playout) takeNote() []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	note := p.note
+	p.note = nil
+	return note
 }
 
 // Run plays songs from the queue, one after another, until ctx is cancelled.
@@ -70,10 +76,10 @@ func (p *Playout) Say(mp3 []byte) bool {
 // is ready the moment the current one ends. If it isn't (at startup, say),
 // Silence plays until it is.
 func (p *Playout) Run(ctx context.Context) error {
-	// Checked up front, because each would go wrong later in a confusing way:
-	// a zero BytesPerSecond makes the pacer divide by zero, a zero ChunkSize
-	// means a song never gets any shorter, and a nil Publish panics on the
-	// first chunk.
+	// check this up front because each would go wrong later in a confusing way
+	// a zero BytesPerSecond makes the pacer divide by zero
+	// a zero ChunkSize means a song never gets any shorter
+	// nil Publish panics on the first chunk.
 	if p.BytesPerSecond <= 0 || p.ChunkSize <= 0 {
 		return errors.New("playout: BytesPerSecond and ChunkSize must both be set")
 	}
@@ -83,32 +89,31 @@ func (p *Playout) Run(ctx context.Context) error {
 	if p.Logger == nil {
 		p.Logger = slog.Default() // calling Error on a nil *slog.Logger panics
 	}
+	// this is pretty key, one clock for the whole station.
 
-	// One clock for the whole station, not one per song. Any delay, such as
-	// the first song's encoding, is caught up like any other.
 	clock := &pacer{
 		bytesPerSecond: int64(p.BytesPerSecond),
 		start:          time.Now()}
+	// give the encoder a context of its own so Run can stop it whenever Run stops
+	// not that run should stop
+	// note that this context will mask the one passed in
 
-	// The encoder gets a context of its own, so Run can stop it whenever Run
-	// stops, for whatever reason. (This ctx hides the one passed in; from
-	// here on, everything should use this one.)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Unbuffered: the encoder finishes the next song, then waits holding it
+	// unbuffered such that the encoder finishes the next song, then waits holding it
 	// until this one ends. So at most two songs are in memory, the one
-	// playing and the one waiting.
+	// playing and the one waiting
 	ready := make(chan prepared)
-	// Buffered, so the encoder can always hand over its error and exit, even
-	// if nobody is reading yet.
+	// buffered so the encoder can always hand over its error and exit, even
+	// if nobody is reading yet
 	encoderErr := make(chan error, 1)
 	go func() {
 		encoderErr <- p.encodeAhead(ctx, ready)
 	}()
 
 	// stopEncoder stops the encoder and waits for it, so no ffmpeg is still
-	// running after Run has returned.
+	// running after Run has returned
 	stopEncoder := func(err error) error {
 		cancel()
 		<-encoderErr
@@ -116,44 +121,40 @@ func (p *Playout) Run(ctx context.Context) error {
 	}
 
 	for {
-		select {
-		// if there's a voice note waiting
-		case voicenote := <-p.Voice:
+		if note := p.takeNote(); note != nil {
 			if p.Announce != nil {
 				p.Logger.Info("now playing a note from the host")
 
 				p.Announce(NowPlaying{Song: library.Song{Title: "A note from the host", Performer: "B. Tuba"}, Started: time.Now()})
 			}
-			// we can play voicenotes the same way we'd play regular songs
-			err := p.playCurrentSong(ctx, voicenote, clock)
+			// can play voicenotes the same way we'd play regular songs
+			err := p.play(ctx, note, clock)
 			if err != nil {
 				return stopEncoder(err)
 			}
-
-		default:
-			// if not we can skip
 		}
 
-		// Playing silence and playing a song only fail when ctx is
+		// playing silence and playing a song only fail when ctx is
 		// cancelled, so every error below means the station is shutting
-		// down.
+		// down
 		next, ok, err := p.nextSong(ctx, ready, clock)
 		if err != nil {
 			return stopEncoder(err)
 		}
 		if !ok {
-			// The encoder closes ready when it stops: the queue was empty, or
-			// the station is shutting down. Its error says which.
+			// encoder closes ready when it stops, either queue was empty or
+			// the station is shutting down
+			// error will says which.
 			return <-encoderErr
 		}
 
 		p.Logger.Info("now playing", "title", next.song.Title, "performer", next.song.Performer)
-		// Announce is optional: main doesn't have to want to know.
+		// announce is optional main doesn't have to want to know.
 		if p.Announce != nil {
 			p.Announce(NowPlaying{Song: next.song, Started: time.Now()})
 		}
 
-		err = p.playCurrentSong(ctx, next.mp3, clock)
+		err = p.play(ctx, next.mp3, clock)
 		if err != nil {
 			return stopEncoder(err)
 		}
@@ -167,9 +168,8 @@ func (p *Playout) Run(ctx context.Context) error {
 // ready is receive-only here (<-chan): nextSong can take songs from it, but
 // the compiler won't let it send on it or close it. Only the encoder may.
 func (p *Playout) nextSong(ctx context.Context, ready <-chan prepared, clock *pacer) (prepared, bool, error) {
-	// With no silence to play, all we can do is wait. Without this, the loop
-	// below would play nothing, wait for nothing, and spin as fast as the
-	// CPU allows.
+	// need some logic here that makes sure we're not playing 'nothing' instead we're playing
+	// 'something' even if that 'something' is just silence. Otherwise cpu goes brr
 	if len(p.Silence) == 0 {
 		next, ok := <-ready
 		return next, ok, nil
@@ -180,12 +180,10 @@ func (p *Playout) nextSong(ctx context.Context, ready <-chan prepared, clock *pa
 		case next, ok := <-ready:
 			return next, ok, nil
 		default:
-			// No song yet: play the silence, then look again. It goes
-			// through the same pacer as the songs, which holds each chunk
-			// until it's due, so this goes round about four times a second,
-			// not millions. playCurrentSong doesn't care that it isn't a
-			// song: it just paces bytes.
-			if err := p.playCurrentSong(ctx, p.Silence, clock); err != nil {
+			// if no song then play the silence and look again.
+			// goes through the same pacer as the songs so this goes about 4 times a second
+
+			if err := p.play(ctx, p.Silence, clock); err != nil {
 				return prepared{}, false, err
 			}
 		}
@@ -193,31 +191,31 @@ func (p *Playout) nextSong(ctx context.Context, ready <-chan prepared, clock *pa
 }
 
 // encodeAhead takes songs from the queue, encodes them, and hands each one
-// to Run through ready. It's the only caller of p.In.Next. It closes ready
+// to Run through ready. It's the only caller of p.Queue.Next. It closes ready
 // when it stops, which is only when the queue is empty or ctx is cancelled.
 func (p *Playout) encodeAhead(ctx context.Context, ready chan<- prepared) error {
-	// Only the sender closes a channel: the same rule as the broadcaster.
+	// only the sender closes a channel, the same rule as the broadcaster.
 	defer close(ready)
 
 	for {
-		song, ok := p.In.Next()
+		song, ok := p.Queue.Next()
 		if !ok {
 			return errors.New("playout: the queue has no songs")
 		}
 
 		mp3, err := p.encode(ctx, song)
 		if err != nil {
-			// ffmpeg is killed when ctx is cancelled, so this "failure" may
-			// just mean we're shutting down.
+			// ffmpeg is killed when ctx is cancelled, so failure may
+			// just mean we're shutting down
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			p.Logger.Error("can't play song, skipping it", "title", song.Title, "error", err)
 
-			// Wait a second before trying the next song. Normally the
-			// encoder spends most of its time waiting for Run to take the
+			// wait a second before trying the next song
+			// normally the encoder spends most of its time waiting for Run to take the
 			// last song it encoded, but if every file were broken it would
-			// never wait, and would spin as fast as the CPU allows.
+			// never wait, and would spin as fast as the CPU allows
 			select {
 			case <-time.After(time.Second):
 			case <-ctx.Done():
@@ -226,8 +224,8 @@ func (p *Playout) encodeAhead(ctx context.Context, ready chan<- prepared) error 
 			continue
 		}
 
-		// The handover. Once sent, the MP3 belongs to Run, and this
-		// goroutine never touches it again.
+		// once sent, the MP3 belongs to Run, and this
+		// goroutine never touches it again
 		select {
 		case ready <- prepared{song: song, mp3: mp3}:
 		case <-ctx.Done():
@@ -239,12 +237,12 @@ func (p *Playout) encodeAhead(ctx context.Context, ready chan<- prepared) error 
 // encode turns one song's WAV into a complete MP3 in memory. The whole song
 // is encoded before any of it plays, so a failure never airs half a song.
 func (p *Playout) encode(ctx context.Context, song library.Song) ([]byte, error) {
-	f, err := os.Open(song.FileName)
+	f, err := os.Open(song.Path)
 	if err != nil {
 		return nil, err
 	}
 	// defer runs when encode returns, so each file is closed as soon as its
-	// song is encoded. In Run's loop it would wait until the station stopped.
+	// song is encoded. In Run's loop it would wait until the station stopped
 	defer f.Close()
 
 	wav, err := audio.DecodeWAV(f)
@@ -259,17 +257,18 @@ func (p *Playout) encode(ctx context.Context, song library.Song) ([]byte, error)
 	return buf.Bytes(), nil
 }
 
-// playCurrentSong hands mp3 to Publish one chunk at a time, each at the
+// play hands mp3 to Publish one chunk at a time, each at the
 // moment the clock says it's due. It returns nil once the whole song has
 // been sent, or ctx's error if the station is shutting down.
-func (p *Playout) playCurrentSong(ctx context.Context, mp3 []byte, clock *pacer) error {
+func (p *Playout) play(ctx context.Context, mp3 []byte, clock *pacer) error {
 	for len(mp3) > 0 {
-		// The last chunk is usually shorter: send only what's left.
+		// The last chunk is usually shorter so send only what's left
 		n := min(p.ChunkSize, len(mp3))
-		// A view into the song, not a copy: nothing writes to mp3 after
-		// encoding, so every listener can share it. The third index caps
-		// the chunk's capacity at n, so an append to it can't write over
-		// the next chunk.
+		// want a view into the song here, not a copy
+		// theoretically nothing should write to mp3 after encoding so every listener
+		// can share it
+		// but capacity has to be capped so an append can't write over the next chunk
+
 		chunk := mp3[:n:n]
 		mp3 = mp3[n:]
 
@@ -277,8 +276,8 @@ func (p *Playout) playCurrentSong(ctx context.Context, mp3 []byte, clock *pacer)
 			return err
 		}
 		p.Publish(chunk)
-		// Counted after sending, because wait works out when the next
-		// chunk is due from the bytes already sent.
+		// counted after sending because wait works out when the next
+		// chunk is due from the bytes already sent
 		clock.sent += int64(n)
 	}
 	return nil
@@ -293,13 +292,13 @@ type pacer struct {
 
 // this is the wait function, playout will call this, then send the chunk, then add the bytes
 // to sent. just blocks until we need to deliver the next chunk
-func (p *pacer) wait(ctx context.Context) error {
+func (pc *pacer) wait(ctx context.Context) error {
 	// when the next chunk will be due
-	due := p.start.Add(bytesToDuration(p.sent, p.bytesPerSecond))
+	due := pc.start.Add(bytesToDuration(pc.sent, pc.bytesPerSecond))
 	// checks if the due date has elapsed
 	late := time.Since(due)
 	if late > maxLag {
-		p.start, p.sent = time.Now(), 0
+		pc.start, pc.sent = time.Now(), 0
 		return nil // reset and go again
 	}
 	if late >= 0 {

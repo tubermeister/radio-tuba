@@ -18,13 +18,13 @@ import (
 	"time"
 )
 
-// The station format: what every listener receives.
+// The station format, what every listener receives.
 const (
 	// Bitrate is in bits per second. It's constant (CBR), so playout can pace
 	// the stream at Bitrate/8 bytes per second.
 	Bitrate    = 128_000
 	SampleRate = 44_100
-	Channels   = 1 // 1920s records are mono
+	Channels   = 1 // 1920s records are mono mostly
 	loudnorm   = "loudnorm=I=-16:TP=-1.5:LRA=11"
 )
 
@@ -37,7 +37,7 @@ const (
 
 // It runs in one pass, as the song is encoded, adjusting the gain as it goes
 // with a few seconds' lookahead. Measuring each song first and then applying
-// one fixed gain (two passes) is more faithful,
+// one fixed gain (two passes) is more faithful but hey ho
 
 // The first 12 bytes of every WAV file.
 type riffHeader struct {
@@ -68,6 +68,14 @@ type WAV struct {
 	Data          io.Reader // the samples, ending at the end of the "data" chunk
 }
 
+// Duration is how long n bytes of w's samples play for: n divided by the
+// bytes in each second (samples a second, times channels, times bytes a
+// sample). A WAV's sizes are 32-bit, so n*time.Second can't overflow.
+func (w WAV) Duration(n int) time.Duration {
+	bytesPerSecond := w.SampleRate * w.Channels * w.BitsPerSample / 8
+	return time.Duration(n) * time.Second / time.Duration(bytesPerSecond)
+}
+
 // DecodeWAV reads a WAV's headers and returns its format, with data positioned
 // at the first sample. Only 16-bit integer PCM is supported so ingestion will have to stick to that
 func DecodeWAV(r io.Reader) (WAV, error) {
@@ -75,13 +83,14 @@ func DecodeWAV(r io.Reader) (WAV, error) {
 	// gonna do a lot of reads so fewer system calls if we read from memory
 	br := bufio.NewReader(r)
 
-	// whole file is one RIFF chunk whose body starts with WAVE. Every number is little-endian
+	// whole file is one RIFF chunk whose body starts with WAVE
+	// every number is little-endian
 	// ids are plain text so byte order not affected
-	var riffH riffHeader
-	if err := binary.Read(br, binary.LittleEndian, &riffH); err != nil {
+	var riff riffHeader
+	if err := binary.Read(br, binary.LittleEndian, &riff); err != nil {
 		return WAV{}, fmt.Errorf("error reading RIFF header: %w", err)
 	}
-	if string(riffH.ID[:]) != "RIFF" || string(riffH.Format[:]) != "WAVE" {
+	if string(riff.ID[:]) != "RIFF" || string(riff.Format[:]) != "WAVE" {
 		return WAV{}, errors.New("not a WAV file")
 	}
 
@@ -89,23 +98,23 @@ func DecodeWAV(r io.Reader) (WAV, error) {
 	var format *fmtChunk
 	for {
 
-		var currentChunk chunkHeader
-		if err := binary.Read(br, binary.LittleEndian, &currentChunk); err != nil {
-			// Running out of file here means there was no data chunk.
+		var header chunkHeader
+		if err := binary.Read(br, binary.LittleEndian, &header); err != nil {
+			// running out of file here means there was no data chunk
 			return WAV{}, fmt.Errorf("reading chunk header (no data chunk?): %w", err)
 		}
 
-		switch string(currentChunk.ID[:]) {
+		switch string(header.ID[:]) {
 		case "fmt ": // IDs are always 4 bytes, so this one ends in a space
-			if currentChunk.Size < 16 {
-				return WAV{}, fmt.Errorf("fmt chunk too small: %d bytes", currentChunk.Size)
+			if header.Size < 16 {
+				return WAV{}, fmt.Errorf("fmt chunk too small: %d bytes", header.Size)
 			}
 			var f fmtChunk
 			if err := binary.Read(br, binary.LittleEndian, &f); err != nil {
 				return WAV{}, fmt.Errorf("reading fmt chunk: %w", err)
 			}
-			// The chunk can be longer than our 16-byte struct so in this case we skip
-			if err := skipChunk(br, currentChunk.Size-16); err != nil {
+			// the chunk can be longer than our 16-byte struct so in this case we skip
+			if err := skipChunk(br, header.Size-16); err != nil {
 				return WAV{}, err
 			}
 			format = &f
@@ -122,6 +131,11 @@ func DecodeWAV(r io.Reader) (WAV, error) {
 				return WAV{}, fmt.Errorf("unsupported audio: format %d, %d-bit (only 16-bit integer PCM)",
 					format.AudioFormat, format.BitsPerSample)
 			}
+			// without these there's nothing to play, and Duration would
+			// divide by zero
+			if format.SampleRate == 0 || format.NumChannels == 0 {
+				return WAV{}, fmt.Errorf("unsupported audio: %d Hz, %d channels", format.SampleRate, format.NumChannels)
+			}
 			return WAV{
 				SampleRate:    int(format.SampleRate),
 				Channels:      int(format.NumChannels),
@@ -129,13 +143,13 @@ func DecodeWAV(r io.Reader) (WAV, error) {
 				// sometimes there is more metadata we don't care about after
 				// the actual song. just get rid of them.
 
-				Data: io.LimitReader(br, int64(currentChunk.Size)),
+				Data: io.LimitReader(br, int64(header.Size)),
 			}, nil
 
 		default:
 			// a chunk we don't need (JUNK, LIST, bext etc. ). Its size says how
 			// far to jump to reach the next header.
-			if err := skipChunk(br, currentChunk.Size); err != nil {
+			if err := skipChunk(br, header.Size); err != nil {
 				return WAV{}, err
 			}
 		}
@@ -162,7 +176,7 @@ func skipChunk(br *bufio.Reader, n uint32) error {
 // can't measure its loudness, which is minus infinity, so it outputs NaN
 // instead of samples, and ffmpeg's MP3 encoder aborts. Silence in part of a
 // song is fine.
-// we made this its own function so nothing apart from silence can request that
+// made this its own function so nothing apart from silence can request that
 // loudnorm be turned off
 func EncodeMP3(ctx context.Context, wav WAV, w io.Writer) error {
 	return encodeMP3(ctx, wav, w, true)
@@ -177,34 +191,31 @@ func encodeMP3(ctx context.Context, wav WAV, w io.Writer, normalise bool) error 
 		return fmt.Errorf("can't encode %d-bit audio, only 16-bit", wav.BitsPerSample)
 	}
 
-	// Input, everything before -i. Raw samples have no header, so these flags
-	// are the only way ffmpeg knows how to read them: signed 16-bit
-	// little-endian (s16le), at the WAV's own rate and channel count.
-	// pipe:0 is ffmpeg's stdin.
+	// raw samples have no header, so these flags are the only way ffmpeg knows how
+	// to read them
 	input := []string{
-		"-f", "s16le",
-		"-ar", strconv.Itoa(wav.SampleRate),
-		"-ac", strconv.Itoa(wav.Channels),
+		"-f", "s16le", // this means signed 16-bit little-endian
+		"-ar", strconv.Itoa(wav.SampleRate), // wav's own rate
+		"-ac", strconv.Itoa(wav.Channels), // wav's own channel count
 		"-i", "pipe:0",
 	}
 
 	args := []string{"-hide_banner", "-loglevel", "error"} // only print real errors
 	args = append(args, input...)
-	// Output, everything after -i. First, if asked, the same loudness for
+	// output, everything after -i. First, if asked, the same loudness for
 	// every song. loudnorm works at 192 kHz inside, and the -ar below
-	// converts back.
+	// converts back
 	if normalise {
 		args = append(args, "-af", loudnorm)
 	}
 	args = append(args,
-		// Then constant-bitrate MP3 in the station format, on stdout
-		// (pipe:1). ffmpeg converts from the input's rate and channels to
-		// these.
+		// then constant-bitrate MP3 in the station format, on stdout (pipe 1)
+		// ffmpeg converts from the input's rate and channels to these.
 		"-ar", strconv.Itoa(SampleRate),
 		"-ac", strconv.Itoa(Channels),
 		"-c:a", "libmp3lame",
 		"-b:a", strconv.Itoa(Bitrate),
-		// No ID3 tags or Info frame, which would end up mid-stream when tracks
+		// no ID3 tags or Info frame, which would end up mid-stream when tracks
 		// are played back to back.
 		"-map_metadata", "-1",
 		"-id3v2_version", "0",
@@ -215,17 +226,17 @@ func encodeMP3(ctx context.Context, wav WAV, w io.Writer, normalise bool) error 
 	)
 
 	//  put arguments in as a slice, not exactly user input but better safe than sorry
-	// CommandContext kills ffmpeg if ctx is cancelled (the station shutting down, say).
+	// CommandContext kills ffmpeg if ctx is cancelled (the station shutting down, say)
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	cmd.Stdin = wav.Data // the samples go in
 	cmd.Stdout = w       // the MP3 comes out
-	// ffmpeg explains failures on stderr; keep that for the error message.
+	// ffmpeg explains failures on stderr which is kept for the error message.
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
-	// Run starts ffmpeg and waits for it to finish. It's clever enough to copy stdin and
+	// run starts ffmpeg and waits for it to finish. It's clever enough to copy stdin and
 	// stdout in separate goroutines, so neither pipe can fill up while the
-	// other waits, which would deadlock.
+	// other waits, which would deadlock
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
@@ -241,7 +252,7 @@ func encodeMP3(ctx context.Context, wav WAV, w io.Writer, normalise bool) error 
 //
 // The encoder pads it out to whole frames so it comes out a little longer, if you're timing.
 func Silence(ctx context.Context, d time.Duration) ([]byte, error) {
-	// Integer maths, so 250 ms is exactly 11,025 samples.
+	// integer maths, so 250 ms is exactly 11,025 samples
 	samples := int(int64(d) * SampleRate / int64(time.Second))
 	if samples <= 0 {
 		return nil, fmt.Errorf("silence must last at least one sample, not %v", d)
@@ -250,13 +261,13 @@ func Silence(ctx context.Context, d time.Duration) ([]byte, error) {
 		SampleRate:    SampleRate,
 		Channels:      Channels,
 		BitsPerSample: 16,
-		// In signed 16-bit samples, 0 is the speaker at rest, and make fills
-		// a new slice with zeros. Two bytes per sample.
+		// in signed 16-bit samples, 0 is the speaker at rest and make fills
+		// a new slice with zeros
+		// two bytes per sample.
 		Data: bytes.NewReader(make([]byte, samples*Channels*2)),
 	}
 	var mp3 bytes.Buffer
-	// Not normalised: silence is silent at any volume, and loudnorm can't
-	// handle it anyway
+	// not normalised as silence is silent at any volume
 	if err := encodeMP3(ctx, wav, &mp3, false); err != nil {
 		return nil, fmt.Errorf("encoding silence: %w", err)
 	}

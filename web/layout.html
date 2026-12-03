@@ -4,7 +4,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Radio Barry</title>
+    {{/* A page can define "title" for itself; this is the default. */}}
+    <title>{{block "title" .}}Radio Barry{{end}}</title>
     <link rel="icon" href="/static/favicon/favicon.ico">
     <link rel="alternate" type="application/rss+xml" title="The Blog of Barry" href="/feed.xml">
     {{/* No whitespace inside <style>: the CSP hash covers these exact bytes. */}}
@@ -19,9 +20,12 @@
          instead of loading a whole new page, so the footer, and the music,
          carries on. htmx 2.0.4, from npm, checksum checked. The config:
          no inline <style> (the CSP would refuse it); no running code from
-         attributes (nothing here needs it); and show error pages, like the
-         404, instead of ignoring the click (htmx's default for 4xx/5xx). */}}
-    <meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false, "responseHandling": [{"code": "204", "swap": false}, {"code": "...", "swap": true}]}'>
+         attributes (nothing here needs it); and swap in only our own pages,
+         a 2xx or the 404 (htmx ignores 4xx/5xx by default). Anything else,
+         like a 429 or a 500, is plain text with no <main>: swapped in, it
+         would remove <main>, and no link would work until a reload. So that
+         click does nothing instead. */}}
+    <meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false, "responseHandling": [{"code": "204", "swap": false}, {"code": "2..", "swap": true}, {"code": "404", "swap": true}, {"code": "...", "swap": false, "error": true}]}'>
     <script src="/static/htmx-2.0.4.min.js" defer></script>
 </head>
 {{/* hx-boost: every link to this site fetches its page in the background.

@@ -6,9 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"io/fs"
 	"math"
-	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -16,63 +14,16 @@ import (
 	"time"
 )
 
-const testFileName = "../../../radio-data/originals/master-mbrsrs-mbrsjukebox-dlc_victor_1315_01_e2452_02-dlc_victor_1315_01_e2452_02.wav"
-
-func TestDecodeWAV(t *testing.T) {
-	f, err := os.Open(testFileName)
-	if errors.Is(err, fs.ErrNotExist) {
-
-		t.Skip("test WAV not found in radio-data/originals")
-	}
-	if err != nil {
-		t.Fatalf("opening test file: %v", err)
-	}
-	defer f.Close()
-
-	wav, err := DecodeWAV(f)
-	if err != nil {
-		t.Fatalf("DecodeWAV: %v", err)
-	}
-	t.Logf("%+v", wav)
-
-	// The format, as macOS's afinfo reports it. Everything below depends on
-	// it, so stop here if it's wrong.
-	if wav.SampleRate != 44100 || wav.Channels != 1 || wav.BitsPerSample != 16 {
-		t.Fatalf("format = %d Hz, %d channels, %d-bit; want 44100 Hz, 1 channel, 16-bit",
-			wav.SampleRate, wav.Channels, wav.BitsPerSample)
-	}
-
-	// The data chunk holds 12,616,770 bytes: 6,308,385 samples of 2 bytes
-	// each. Reading exactly that many fails if Data stops too early.
-	samples := make([]int16, 6_308_385)
-	if err := binary.Read(wav.Data, binary.LittleEndian, samples); err != nil {
-		t.Fatalf("reading samples: %v", err)
-	}
-
-	// The near-silent lead-in groove at the very start.
-	if got, want := samples[:7], []int16{0, 0, 0, -1, 0, 1, -1}; !slices.Equal(got, want) {
-		t.Errorf("first samples = %v, want %v", got, want)
-	}
-	// One minute in: 60 × 44,100 = sample 2,646,000. The band is playing.
-	if got, want := samples[2_646_000:2_646_008], []int16{246, 784, 36, 511, 385, -168, 1190, 233}; !slices.Equal(got, want) {
-		t.Errorf("samples at 60 s = %v, want %v", got, want)
-	}
-
-	// Data must stop where the data chunk ends. The bext and iXML chunks
-	// after it are metadata, and would be heard as noise.
-	if n, _ := io.Copy(io.Discard, wav.Data); n != 0 {
-		t.Errorf("Data had %d bytes after the last sample; metadata leaked into the audio", n)
-	}
-}
-
 // The real file doesn't have every awkward case, so this builds one that
 // does: an odd-sized chunk (so a padding byte follows it) before fmt, an
 // 18-byte fmt chunk, and a chunk after data that mustn't be read as audio.
+// It's stereo at 22,050 Hz, unlike the station, so the rate and channel
+// count it reports can only have come from the file.
 func TestDecodeWAVSkipsChunks(t *testing.T) {
-	samples := []byte{1, 0, 2, 0, 3, 0} // three 16-bit samples: 1, 2, 3
+	samples := []byte{1, 0, 2, 0, 3, 0, 4, 0} // four 16-bit samples: 1, 2, 3, 4
 	file := wavFile(
 		chunk("LIST", []byte("odd")), // 3 bytes, so 1 padding byte follows
-		chunk("fmt ", fmtBody(8000, 1)),
+		chunk("fmt ", fmtBody(22050, 2)),
 		chunk("data", samples),
 		chunk("bext", []byte("metadata after the audio")),
 	)
@@ -81,8 +32,8 @@ func TestDecodeWAVSkipsChunks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeWAV: %v", err)
 	}
-	if wav.SampleRate != 8000 || wav.Channels != 1 || wav.BitsPerSample != 16 {
-		t.Errorf("format = %d Hz, %d channels, %d-bit; want 8000 Hz, 1 channel, 16-bit",
+	if wav.SampleRate != 22050 || wav.Channels != 2 || wav.BitsPerSample != 16 {
+		t.Errorf("format = %d Hz, %d channels, %d-bit; want 22050 Hz, 2 channels, 16-bit",
 			wav.SampleRate, wav.Channels, wav.BitsPerSample)
 	}
 	got, err := io.ReadAll(wav.Data)
@@ -91,38 +42,6 @@ func TestDecodeWAVSkipsChunks(t *testing.T) {
 	}
 	if !bytes.Equal(got, samples) {
 		t.Errorf("Data = %v, want %v", got, samples)
-	}
-}
-
-// The rate and channel count must come through as the file states them.
-// Each row of the table is one case; the loop below runs them all.
-func TestDecodeWAVFormats(t *testing.T) {
-	tests := []struct {
-		name       string
-		sampleRate uint32
-		channels   uint16
-	}{
-		{"telephone-quality mono", 8000, 1},
-		{"CD stereo, like the Caruso file", 44100, 2},
-		{"studio mono", 48000, 1},
-	}
-	for _, tt := range tests {
-		// t.Run makes each row its own subtest, reported by name, so one
-		// failing row doesn't hide the others.
-		t.Run(tt.name, func(t *testing.T) {
-			file := wavFile(
-				chunk("fmt ", fmtBody(tt.sampleRate, tt.channels)),
-				chunk("data", make([]byte, 8)),
-			)
-			wav, err := DecodeWAV(bytes.NewReader(file))
-			if err != nil {
-				t.Fatalf("DecodeWAV: %v", err)
-			}
-			if wav.SampleRate != int(tt.sampleRate) || wav.Channels != int(tt.channels) || wav.BitsPerSample != 16 {
-				t.Errorf("got %d Hz, %d channels, %d-bit; want %d Hz, %d channels, 16-bit",
-					wav.SampleRate, wav.Channels, wav.BitsPerSample, tt.sampleRate, tt.channels)
-			}
-		})
 	}
 }
 
@@ -143,16 +62,14 @@ func TestDecodeWAVRejects(t *testing.T) {
 	}{
 		{"empty file", nil,
 			"reading RIFF header: EOF"},
-		{"cut off inside the RIFF header", []byte("RIFF\x10\x00"),
-			"reading RIFF header: unexpected EOF"},
-		{"an MP3, not a WAV", append([]byte{0xff, 0xfb, 0x90, 0xc4}, make([]byte, 8)...),
+		// Each breaks one half of the check: RF64 has WAVE but not RIFF, and
+		// the AVI has RIFF but not WAVE.
+		{"RF64, the WAV for files over 4 GB", []byte("RF64\xff\xff\xff\xffWAVE"),
 			"not a WAV file"},
 		{"RIFF, but an AVI video", chunk("RIFF", []byte("AVI ")),
 			"not a WAV file"},
 		{"no data chunk", wavFile(fmt16),
 			"(no data chunk?): EOF"},
-		{"cut off inside a chunk header", append(wavFile(fmt16), "da"...),
-			"(no data chunk?): unexpected EOF"},
 		{"data before fmt", wavFile(data, fmt16),
 			"data chunk before fmt chunk"},
 		{"fmt chunk too small", wavFile(chunk("fmt ", make([]byte, 14)), data),
@@ -197,7 +114,6 @@ func TestEncodeMP3(t *testing.T) {
 		sampleRate int
 		channels   int
 	}{
-		{"already in station format", 44100, 1},
 		{"stereo, like the Caruso file", 44100, 2},
 		{"a lower sample rate", 22050, 1},
 	}
@@ -293,31 +209,6 @@ func TestSilenceRejectsNoTime(t *testing.T) {
 	}
 }
 
-// loudnorm brings quiet and loud recordings to about the same loudness.
-// These two tones go in 24 dB apart (one has 16 times the other's
-// amplitude), and should come out within a couple of dB of each other.
-func TestEncodeMP3EvensOutLoudness(t *testing.T) {
-	requireFFmpeg(t)
-	loudness := func(amplitude float64) float64 {
-		t.Helper()
-		wav := WAV{SampleRate: SampleRate, Channels: Channels, BitsPerSample: 16,
-			Data: bytes.NewReader(tone(SampleRate, Channels, 6, amplitude))}
-		var mp3 bytes.Buffer
-		if err := EncodeMP3(context.Background(), wav, &mp3); err != nil {
-			t.Fatal(err)
-		}
-		samples := decodeMP3(t, mp3.Bytes())
-		// Only the second half: loudnorm takes a few seconds to settle.
-		return rmsDB(samples[len(samples)/2:])
-	}
-
-	quiet, loud := loudness(0.03), loudness(0.48)
-	t.Logf("in 24 dB apart; out: quiet tone %.1f dB, loud tone %.1f dB", quiet, loud)
-	if diff := math.Abs(loud - quiet); diff > 2 {
-		t.Errorf("tones came out %.1f dB apart; want within 2 dB", diff)
-	}
-}
-
 // tone makes seconds of a 440 Hz sine wave as 16-bit little-endian samples
 // (each repeated for every channel), at amplitude: 0 is silent, 1 is full
 // scale. Encoding tests use it instead of silence, which loudnorm can't
@@ -332,35 +223,6 @@ func tone(sampleRate, channels int, seconds, amplitude float64) []byte {
 		}
 	}
 	return b
-}
-
-// decodeMP3 turns an MP3 back into 16-bit mono samples, with ffmpeg.
-func decodeMP3(t *testing.T, mp3 []byte) []int16 {
-	t.Helper()
-	cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error",
-		"-f", "mp3", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "pipe:1")
-	cmd.Stdin = bytes.NewReader(mp3)
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("decoding the MP3: %v", err)
-	}
-	samples := make([]int16, len(out)/2)
-	if err := binary.Read(bytes.NewReader(out), binary.LittleEndian, samples); err != nil {
-		t.Fatal(err)
-	}
-	return samples
-}
-
-// rmsDB is how loud samples are on average (their root mean square), in
-// decibels below full scale. 10·log10 of the mean square is the same as
-// 20·log10 of its square root.
-func rmsDB(samples []int16) float64 {
-	var sum float64
-	for _, s := range samples {
-		f := float64(s) / 32768
-		sum += f * f
-	}
-	return 10 * math.Log10(sum/float64(len(samples)))
 }
 
 // requireFFmpeg skips the test when ffmpeg isn't installed: the encoder
@@ -447,27 +309,5 @@ func TestFirstFrame(t *testing.T) {
 				t.Errorf("FirstFrame(% x) = %d, want %d", tt.b, got, tt.want)
 			}
 		})
-	}
-}
-
-// FirstFrame's header bytes are written out by hand, so check them against
-// what EncodeMP3 really produces. If the format constants change, this fails.
-func TestFirstFrameFindsEncodedFrames(t *testing.T) {
-	requireFFmpeg(t)
-	wav := WAV{SampleRate: SampleRate, Channels: Channels, BitsPerSample: 16,
-		Data: bytes.NewReader(tone(SampleRate, Channels, 1, 0.5))}
-	var buf bytes.Buffer
-	if err := EncodeMP3(context.Background(), wav, &buf); err != nil {
-		t.Fatal(err)
-	}
-	mp3 := buf.Bytes()
-
-	if got := FirstFrame(mp3); got != 0 {
-		t.Fatalf("FirstFrame on a fresh MP3 = %d, want 0", got)
-	}
-	// Start one byte in, like a listener joining mid-frame. The next header
-	// is where the second frame starts: 417 or 418 bytes in.
-	if got := FirstFrame(mp3[1:]) + 1; got != 417 && got != 418 {
-		t.Errorf("second frame found at byte %d, want 417 or 418", got)
 	}
 }

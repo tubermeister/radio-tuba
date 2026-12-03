@@ -6,30 +6,9 @@ import (
 	"net/http"
 	"os"
 	"strings"
-
-	"golang.org/x/time/rate"
 )
 
-const (
-	requestsPerSecond = 1000
-	requestBurst      = 1000
-)
-
-// limit rejects requests with 429 once the global rate limit is exceeded.
-// Unlike SecurityMiddleware, a rejected request never reaches the next handler.
-func limit(next http.Handler, limiter *rate.Limiter) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !limiter.Allow() {
-			http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
-			return
-		}
-
-		next.ServeHTTP(w, r)
-	})
-
-}
-
-// SecurityMiddleware sets security response headers on every response
+// securityHeaders sets security response headers on every response
 // before handing the request on to the next handler
 func securityHeaders(next http.Handler, csp string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +16,10 @@ func securityHeaders(next http.Handler, csp string) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", csp)
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
+		// don't let anything embed
+
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 
 		next.ServeHTTP(w, r)
 	})
@@ -64,5 +47,11 @@ func contentSecurityPolicy(stylesheetPath string) (string, error) {
 		return "", err
 	}
 	sum := sha256.Sum256(css)
-	return "default-src 'self'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'", nil
+	// The last three don't fall back to default-src, so each is spelt out:
+	// no <base> tag may change where the page's links lead, forms may only
+	// send to this site, and no site may show these pages in a frame (the
+	// modern form of X-Frame-Options).
+	return "default-src 'self'; " +
+		"style-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'; " +
+		"base-uri 'none'; form-action 'self'; frame-ancestors 'none'", nil
 }

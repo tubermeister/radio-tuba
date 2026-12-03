@@ -95,7 +95,9 @@ station.onmessage = (event) => {
   const song = JSON.parse(event.data);
   // textContent, never innerHTML: the browser shows the text as text, so a
   // title containing <script> could never run as code.
-  nowPlaying.textContent = `${song.title}, ${song.performer} (${song.year})`;
+  // A note from the host has no year, so there's none to show.
+  const year = song.year ? ` (${song.year})` : '';
+  nowPlaying.textContent = `${song.title}, ${song.performer}${year}`;
   // The record's label, if there's a photo of it. encodeURIComponent keeps
   // a name with a space or a # in it from breaking the address.
   art.hidden = !song.art;

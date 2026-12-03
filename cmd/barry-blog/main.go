@@ -14,50 +14,38 @@ import (
 
 func main() {
 
-	err := Run()
+	err := run()
 	if err != nil {
-		fmt.Print(err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func Run() error {
-	// 1. logger, then godotenv.Load(".env") (a missing file is only logged, as now)
-	// 2. cfg, err := loadConfig(os.Getenv)
-	// 3. ctx, stop := signal.NotifyContext(...); defer stop()
-	// 4. radioHandlers, err := radio.Start(ctx, radio.Config{...})
-	// 5. public, err := site.New(site.Config{...}, radioHandlers.Public)
-	// 6. return serve(ctx, cfg, public, radioHandlers.Voice, logger)
+func run() error {
 
 	logger := slog.Default()
-	// Stop cleanly on Ctrl+C or when systemd sends SIGTERM.
+	// stop cleanly on Ctrl+C or when systemd sends SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := godotenv.Load(".env"); err != nil {
 		logger.Error("couldn't load .env file", "error", err)
 	}
-	config, err := loadConfig(os.Getenv)
+	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
-	fmt.Println(config)
 
 	// The radio plays from now until ctx is cancelled.
 	radioHandlers, err := radio.Start(ctx, radio.Config{
-		DataDir:      config.radioData,
-		MaxListeners: config.maxListeners,
+		DataDir:      cfg.radioData,
+		MaxListeners: cfg.maxListeners,
 		Logger:       logger,
 	})
 	if err != nil {
 		return err
 	}
 
-	err = serve(ctx, config, radioHandlers.Public, radioHandlers.Voice, logger)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return serve(ctx, cfg, radioHandlers.Public, radioHandlers.Voice, logger)
 
 }

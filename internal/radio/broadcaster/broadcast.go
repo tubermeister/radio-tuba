@@ -15,7 +15,6 @@ import "context"
 // twice or sent to after closing.
 
 // Chunks are shared not copied, so must make sure to not change slice after publishing.
-
 type AudioBroadcaster struct {
 	in          chan []byte      // chunks from playout
 	subscribe   chan chan []byte // new listeners' channels. basically send me where you'd like me to put the music
@@ -30,20 +29,20 @@ type AudioBroadcaster struct {
 // chunks behind before being dropped, and starts with the last historySize
 // chunks. Call Run to start it.
 func New(bufferSize, historySize int) *AudioBroadcaster {
-	// With no buffer, a chunk could only be delivered if the listener were
-	// waiting at that exact moment, so almost everyone would be dropped.
+	// with no buffer, a chunk could only be delivered if the listener were
+	// waiting at that exact moment, so almost everyone would be dropped
 	if bufferSize < 1 {
 		panic("broadcaster: bufferSize must be at least 1")
 	}
 	// Run puts the history in a new channel without checking anything, so
 	// we check here if the history can fit in the buffer with room to spare
-	// otherwise it would get dropped immediately.
+	// otherwise it would get dropped immediately
 
 	if historySize < 0 || historySize >= bufferSize {
 		panic("broadcaster: historySize must be at least 0 and less than bufferSize")
 	}
-	// The channels have to be made here. A struct's channels start out nil,
-	// and sending to or receiving from a nil channel blocks forever.
+	// the channels have to be made here as a struct's channels start out nil,
+	// and sending to or receiving from a nil channel blocks forever
 	return &AudioBroadcaster{
 		in:          make(chan []byte),
 		subscribe:   make(chan chan []byte),
@@ -57,7 +56,7 @@ func New(bufferSize, historySize int) *AudioBroadcaster {
 // Run delivers chunks until ctx is cancelled. When it returns, it closes
 // every listener's channel, so their handlers know to stop.
 func (b *AudioBroadcaster) Run(ctx context.Context) {
-	// Only Run can see these
+	// only Run can see these
 	listeners := make(map[chan []byte]struct{})
 	var history [][]byte // the last historySize chunks, oldest first
 
@@ -65,8 +64,8 @@ func (b *AudioBroadcaster) Run(ctx context.Context) {
 		for ch := range listeners {
 			close(ch)
 		}
-		// From now on nothing receives on in, subscribe or unsubscribe.
-		// Closing done tells anyone trying to send there to give up.
+		// from now on nothing receives on in, subscribe or unsubscribe.
+		// closing done tells anyone trying to send there to give up.
 		close(b.done)
 	}()
 
@@ -77,47 +76,36 @@ func (b *AudioBroadcaster) Run(ctx context.Context) {
 			if b.historySize > 0 {
 				history = append(history, chunk)
 				if len(history) > b.historySize {
-					// Forget the oldest. This only moves the start of the
-					// slice; append copies the rest to a new array when it
-					// runs out of room, so the memory doesn't keep growing.
+					// forget the oldest. This only moves the start of the slice
+					// append copies the rest to a new array when it runs out of room, so the memory doesn't keep growing
 					history = history[1:]
 				}
 			}
 
 			for ch := range listeners {
-				// Never wait for a listener: one slow connection would
-				// stall Run, then Publish, then playout's clock, and so
-				// every other listener.
 				select {
 				case ch <- chunk:
 				default:
-					// we have to put a default here, otherwise this would block
-					// Their channel is full: they're too far behind.
-					// Skipping chunks for them would cut MP3 frames in half
-					// and glitch what they hear, so drop them instead.
-					// Closing the channel tells their handler.
+					// have to put a default here, otherwise this would block
+					// if can't send a chunk then presumably channel is full, they're too
+					// far behind
+					// drop 'em and close the channel
 					delete(listeners, ch)
-					// Empty the channel before closing it. A closed channel
-					// still hands over what's in it, so otherwise their
-					// handler would send all of it first, at their slow
-					// pace, holding a place at the station all the while.
-					empty(ch)
+					empty(ch) // empty before closing
 					close(ch)
 				}
 			}
 
 		case ch := <-b.subscribe:
-			// The burst. Plain sends, with no select: ch is brand new and
-			// empty, and New made sure the history is smaller than its
-			// buffer, so these can never block.
+			// send a burst on connect
 			for _, chunk := range history {
 				ch <- chunk
 			}
 			listeners[ch] = struct{}{}
+			// add them to the map
 
 		case ch := <-b.unsubscribe:
-			// They may already be gone, dropped for being slow. Closing
-			// their channel a second time would panic.
+			// check if the channel is still there, may be gone already for being slow
 			if _, ok := listeners[ch]; ok {
 				delete(listeners, ch)
 				close(ch)
@@ -139,8 +127,7 @@ func empty(ch chan []byte) {
 		select {
 		case <-ch:
 		default:
-			// Nothing waiting. return, not break: a break here would only
-			// leave the select, not the loop.
+			// if there's nothing left can return
 			return
 		}
 	}
@@ -157,9 +144,9 @@ func (b *AudioBroadcaster) Subscribe() (<-chan []byte, func()) {
 	select {
 	case b.subscribe <- ch:
 	case <-b.done:
-		// Run has stopped, so nothing will ever arrive. Run never saw this
-		// channel, so it's still ours to close: the caller then sees
-		// "finished" straight away instead of waiting forever.
+		// presumably Run has stopped so nothing will come so may as
+		// well close the channel
+		// safe to close here  as run never sees the done channel
 		close(ch)
 		return ch, func() {}
 	}
@@ -167,7 +154,7 @@ func (b *AudioBroadcaster) Subscribe() (<-chan []byte, func()) {
 	leave := func() {
 		select {
 		case b.unsubscribe <- ch:
-		case <-b.done: // Run has stopped, and closed ch on its way out
+		case <-b.done: // run has stopped, and closed ch on its way out
 		}
 	}
 	return ch, leave

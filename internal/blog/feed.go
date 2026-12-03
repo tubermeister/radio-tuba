@@ -1,6 +1,7 @@
 package blog
 
 import (
+	"bytes"
 	"encoding/xml"
 	"net/http"
 	"slices"
@@ -28,14 +29,12 @@ type rssItem struct {
 	Description string `xml:"description"`
 }
 
-// BuildFeed renders every cached post as an RSS 2.0 feed, newest first. Feed
+// BuildFeed renders every post as an RSS 2.0 feed, newest first. Feed
 // readers need absolute URLs, so links are built from baseURL.
-func BuildFeed(cache map[string]PostPageData, baseURL string) ([]byte, error) {
-	pages := make([]PostPageData, 0, len(cache))
-	for _, p := range cache {
-		pages = append(pages, p)
-	}
-	slices.SortFunc(pages, func(a, b PostPageData) int {
+func BuildFeed(posts []PostPageData, baseURL string) ([]byte, error) {
+	// sort a copy, so the caller's slice is left as it was
+	posts = slices.Clone(posts)
+	slices.SortFunc(posts, func(a, b PostPageData) int {
 		return b.Post.CreatedAt.Compare(a.Post.CreatedAt)
 	})
 
@@ -47,15 +46,15 @@ func BuildFeed(cache map[string]PostPageData, baseURL string) ([]byte, error) {
 			Description: "The Blog of Barry",
 		},
 	}
-	for _, p := range pages {
+	for _, p := range posts {
 		link := baseURL + "/posts/" + p.Post.Slug
 		feed.Channel.Items = append(feed.Channel.Items, rssItem{
 			Title:   p.Post.Title,
 			Link:    link,
 			GUID:    link,
 			PubDate: p.Post.CreatedAt.Format(time.RFC1123Z),
-			// The full post, so it can be read entirely inside a feed reader.
-			// encoding/xml escapes the HTML, which is how RSS expects it.
+			// the full post, so it can be read entirely inside a feed reader
+			// encoding/xml escapes the HTML, which is how RSS expects it
 			Description: string(p.HTMLBody),
 		})
 	}
@@ -67,10 +66,15 @@ func BuildFeed(cache map[string]PostPageData, baseURL string) ([]byte, error) {
 	return append([]byte(xml.Header), body...), nil
 }
 
-// FeedHandler serves a feed that was built once at startup.
+// FeedHandler serves a feed that was built once at startup
 func FeedHandler(feed []byte) http.HandlerFunc {
+	// called once at startup just after the feed is built, so now is when this
+	// feed was made
+	built := time.Now()
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
-		w.Write(feed)
+		// ServeContent used here as has a last-modified header
+		// so when nothing has changed will answer 304 instead of whole feed again
+		http.ServeContent(w, r, "feed.xml", built, bytes.NewReader(feed))
 	}
 }

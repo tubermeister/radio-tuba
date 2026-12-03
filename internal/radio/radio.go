@@ -7,9 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"radio-tuba/internal/radio/audio"
 	"radio-tuba/internal/radio/broadcaster"
 	"radio-tuba/internal/radio/httpapi"
@@ -88,34 +86,26 @@ func Start(ctx context.Context, cfg Config) (Handlers, error) {
 		logger = slog.Default() // calling Info on a nil *slog.Logger panics
 	}
 
-	// Playout encodes every song with ffmpeg as it plays. Without ffmpeg it
-	// would skip song after song forever, so refuse to start instead.
+	// may as well check for ffmpeg here as nothing will work without it
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		return Handlers{}, fmt.Errorf("ffmpeg isn't installed: %w", err)
 	}
-
-	// Made once, and played whenever no song is ready, so listeners always
-	// hear something. Short, because a song that becomes ready waits for the
-	// silence playing to finish.
+	// make some silence, this is just bytes so can refer to the same thing forever
 	silence, err := audio.Silence(ctx, silenceLength)
 	if err != nil {
 		return Handlers{}, fmt.Errorf("making silence: %w", err)
 	}
 
-	// hardcoded the tracks.json here
-	tracks, err := library.Load(filepath.Join(cfg.DataDir, "tracks.json"), cfg.DataDir)
+	tracks, art, err := library.Load(cfg.DataDir, logger)
 	if err != nil {
 		return Handlers{}, fmt.Errorf("loading the track list: %w", err)
 	}
-	// With no songs, playout would stop the moment it started. Better to
-	// find out now, while the program is starting.
+	// check if there ain't no songs
 	if len(tracks) == 0 {
-		return Handlers{}, errors.New("the track list has no songs")
+		return Handlers{}, errors.New("no songs to play: the track list is empty, or none of its WAVs can be found")
 	}
 
 	logger.Info("track list loaded", "songs", len(tracks))
-
-	art := findArt(tracks, cfg.DataDir, logger)
 
 	// build a new queue of songs, randomly shuffled at start
 	q := queue.New(tracks, rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())))
@@ -127,13 +117,12 @@ func Start(ctx context.Context, cfg Config) (Handlers, error) {
 	// setup what's on air for the board. Doesn't need a goroutine, just uses a simple mutex
 	board := nowplaying.New()
 
-	// setup the station. Use the methods we've built already with the receiver attached, so
+	// setup the station which uses the methods built already with the receiver attached, so
 	// playout can call them without knowing anything about them
 	station := &playout.Playout{
-		In:             q,
+		Queue:          q,
 		Publish:        broadcast.Publish,
 		Announce:       board.Set,
-		Voice:          make(chan []byte, 1), // make a channel for the voice here
 		BytesPerSecond: audio.Bitrate / 8,
 		ChunkSize:      chunkSize,
 		Silence:        silence,
@@ -148,8 +137,8 @@ func Start(ctx context.Context, cfg Config) (Handlers, error) {
 		}
 	}()
 
-	// setup the first server, the radio server.
-	api := &httpapi.Server{
+	// set up the public handlers: the stream, now playing and label photos
+	public := &httpapi.Public{
 		Audio:        broadcast,
 		NowPlaying:   board,
 		Logger:       logger,
@@ -157,7 +146,7 @@ func Start(ctx context.Context, cfg Config) (Handlers, error) {
 		Art:          art,
 	}
 
-	privateApi := &httpapi.VoiceServer{
+	voice := &httpapi.Voice{
 		MaxBytes:    maxVoiceBytes,
 		MaxDuration: maxVoiceLength,
 		Say:         station.Say,
@@ -165,30 +154,9 @@ func Start(ctx context.Context, cfg Config) (Handlers, error) {
 	}
 
 	return Handlers{
-		Public: api.Public(),
-		Voice:  privateApi.Private(),
+		Public: public.Handler(),
+		Voice:  voice.Handler(),
 	}, nil
-	// we return a struct here instead of two handlers so that main can differentiate between the two easier
+	// return a struct here instead of two handlers so that main can differentiate between the two easier
 
-}
-
-func findArt(tracks []library.Song, dir string, logger *slog.Logger) map[string]string {
-	// The label photos, by name, for the art route. A song whose photo is
-	// missing plays on without one: a typo in tracks.json shouldn't stop the
-	// station, but it should show up in the log.
-	art := make(map[string]string)
-	for i := range tracks {
-		name := tracks[i].Art
-		if name == "" {
-			continue
-		}
-		path := filepath.Join(dir, "art", name)
-		if _, err := os.Stat(path); err != nil {
-			logger.Warn("label photo missing; the song will show without one", "song", tracks[i].Title, "error", err)
-			tracks[i].Art = "" // so the page never asks for it
-			continue
-		}
-		art[name] = path
-	}
-	return art
 }

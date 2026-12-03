@@ -7,7 +7,7 @@ import (
 )
 
 func TestBuildFeed(t *testing.T) {
-	body, err := BuildFeed(fakePostCache(3), "https://barry.tube")
+	body, err := BuildFeed(fakePosts(3), "https://barry.tube")
 	if err != nil {
 		t.Fatalf("BuildFeed: %v", err)
 	}
@@ -20,7 +20,7 @@ func TestBuildFeed(t *testing.T) {
 		t.Fatalf("got %d items, want 3", len(got.Channel.Items))
 	}
 
-	// fakePostCache dates post-02 newest, so it should come first.
+	// fakePosts dates post-02 newest, so it should come first.
 	first := got.Channel.Items[0]
 	if first.Link != "https://barry.tube/posts/post-02" {
 		t.Errorf("first item link = %q, want the newest post", first.Link)

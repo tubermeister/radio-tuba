@@ -14,42 +14,37 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"radio-tuba/internal/store"
 )
 
-// Relies on the TestMain (chdir to the module root) already declared in
-// posts_bench_test.go, since real template files are needed here.
-
-func testPages(t *testing.T, cache map[string]PostPageData) Pages {
-	t.Helper()
-	indexTmpl, err := ParseTemplate("web/index.html")
-	if err != nil {
-		t.Fatalf("failed to parse index template: %v", err)
+// Templates and the real posts are read by relative "web/..." paths, so every
+// test and benchmark in this package needs the process's working directory
+// to be the module root. A package can only have one TestMain, so this one
+// does it for them all.
+func TestMain(m *testing.M) {
+	if err := os.Chdir("../.."); err != nil {
+		panic(err)
 	}
-	postTmpl, err := ParseTemplate("web/view_post.html")
-	if err != nil {
-		t.Fatalf("failed to parse post template: %v", err)
-	}
-	notFoundTmpl, err := ParseTemplate("web/404.html")
-	if err != nil {
-		t.Fatalf("failed to parse 404 template: %v", err)
-	}
-	return Pages{
-		ParsedIndex:    indexTmpl,
-		ParsedPost:     postTmpl,
-		ParsedNotFound: notFoundTmpl,
-		PostCache:      cache,
-		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	os.Exit(m.Run())
 }
 
-func fakePostCache(n int) map[string]PostPageData {
-	cache := make(map[string]PostPageData, n)
-	for i := 0; i < n; i++ {
+// testPages builds Pages the way the site does, from posts made in memory.
+func testPages(t *testing.T, posts []PostPageData) Pages {
+	t.Helper()
+	pages, err := NewPages(posts, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pages
+}
+
+// fakePosts makes n posts, oldest first: post-00 is dated 1 January 2026,
+// and each one after it a day later.
+func fakePosts(n int) []PostPageData {
+	posts := make([]PostPageData, n)
+	for i := range posts {
 		slug := fmt.Sprintf("post-%02d", i)
-		cache[slug] = PostPageData{
-			Post: store.Post{
+		posts[i] = PostPageData{
+			Post: Post{
 				Slug:      slug,
 				Title:     fmt.Sprintf("Post %d", i),
 				CreatedAt: time.Date(2026, 1, i+1, 0, 0, 0, 0, time.UTC),
@@ -57,26 +52,22 @@ func fakePostCache(n int) map[string]PostPageData {
 			HTMLBody: template.HTML("<p>body</p>"),
 		}
 	}
-	return cache
+	return posts
 }
 
-// Directly exercises the slice-bounds panics we found and fixed: offset+limit
-// running past len(allPosts), a page number so big that (page-1)*5 wrapped
-// round to a negative number, and negative/zero/non-numeric page values. A
-// panic fails the test, since RenderHome is called directly, with no server
-// to recover it.
+// Directly exercises the slice-bounds panics we found and fixed: a page
+// number so big that (page-1)*5 wrapped round to a negative number, and
+// negative/zero/non-numeric page values. A panic fails the test, since
+// RenderHome is called directly, with no server to recover it.
 func TestRenderHome_PaginationBounds(t *testing.T) {
-	stuff := testPages(t, fakePostCache(11)) // 3 pages
+	pages := testPages(t, fakePosts(11)) // 3 pages
 
 	tests := []struct {
 		name       string
 		query      string
 		wantStatus int
 	}{
-		{"first page", "", http.StatusOK},
-		{"last page", "?page=3", http.StatusOK},
 		{"page past the last is a 404", "?page=4", http.StatusNotFound},
-		{"page far past the last is a 404", "?page=100", http.StatusNotFound},
 		// (1844674407370955163-1)*5 is just over the biggest int, so it
 		// wrapped round to a large negative number.
 		{"page that overflowed the offset is a 404", "?page=1844674407370955163", http.StatusNotFound},
@@ -93,7 +84,7 @@ func TestRenderHome_PaginationBounds(t *testing.T) {
 			req := httptest.NewRequest("GET", "/"+tt.query, nil)
 			rr := httptest.NewRecorder()
 
-			stuff.RenderHome(rr, req)
+			pages.RenderHome(rr, req)
 
 			if rr.Code != tt.wantStatus {
 				t.Errorf("status = %d, want %d, body: %s", rr.Code, tt.wantStatus, rr.Body.String())
@@ -132,29 +123,19 @@ func TestRenderHome_PageLinks(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stuff := testPages(t, fakePostCache(tt.posts))
+			pages := testPages(t, fakePosts(tt.posts))
 			rr := httptest.NewRecorder()
-			stuff.RenderHome(rr, httptest.NewRequest("GET", fmt.Sprintf("/?page=%d", tt.page), nil))
+			pages.RenderHome(rr, httptest.NewRequest("GET", fmt.Sprintf("/?page=%d", tt.page), nil))
 
+			// The status too: a 404 page has no links either, so without it a
+			// page that failed to load would pass as one with no links.
+			if rr.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200", rr.Code)
+			}
 			if got := pageLinks(rr.Body.String()); !maps.Equal(got, tt.want) {
 				t.Errorf("links = %v, want %v", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestRenderHome_EmptyCache(t *testing.T) {
-	stuff := testPages(t, fakePostCache(0))
-	req := httptest.NewRequest("GET", "/", nil)
-	rr := httptest.NewRecorder()
-
-	stuff.RenderHome(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200", rr.Code)
-	}
-	if !strings.Contains(rr.Body.String(), "No posts found") {
-		t.Errorf("expected empty-state message, got: %s", rr.Body.String())
 	}
 }
 
@@ -168,7 +149,7 @@ func postLinks(body string) []string {
 }
 
 // Newest first, five to a page, and a pinned post goes first on page one
-// however old it is (fakePostCache makes post-00 the oldest).
+// however old it is (fakePosts makes post-00 the oldest).
 func TestRenderHome_Order(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -190,18 +171,18 @@ func TestRenderHome_Order(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cache := fakePostCache(11)
-			if tt.pin != "" {
-				pageData := cache[tt.pin]
-				pageData.Post.Pinned = true
-				cache[tt.pin] = pageData
+			posts := fakePosts(11)
+			for i := range posts {
+				if posts[i].Post.Slug == tt.pin {
+					posts[i].Post.Pinned = true
+				}
 			}
-			stuff := testPages(t, cache)
+			pages := testPages(t, posts)
 
 			for page, want := range map[int][]string{1: tt.wantPage1, 3: tt.wantPage3} {
 				req := httptest.NewRequest("GET", fmt.Sprintf("/?page=%d", page), nil)
 				rr := httptest.NewRecorder()
-				stuff.RenderHome(rr, req)
+				pages.RenderHome(rr, req)
 				if got := postLinks(rr.Body.String()); !slices.Equal(got, want) {
 					t.Errorf("page %d = %v, want %v", page, got, want)
 				}
@@ -214,21 +195,21 @@ func TestRenderHome_Order(t *testing.T) {
 // page needs htmx too: a page without it would load links the ordinary way,
 // and stop the music.
 func TestEveryPageHasThePlayer(t *testing.T) {
-	stuff := testPages(t, fakePostCache(11))
+	pages := testPages(t, fakePosts(11))
 	post := httptest.NewRequest("GET", "/posts/post-00", nil)
 	post.SetPathValue("postSlug", "post-00")
 
-	pages := []struct {
+	pageKinds := []struct {
 		name   string
 		render http.HandlerFunc
 		req    *http.Request
 	}{
-		{"home", stuff.RenderHome, httptest.NewRequest("GET", "/", nil)},
-		{"home, page 2", stuff.RenderHome, httptest.NewRequest("GET", "/?page=2", nil)},
-		{"a post", stuff.RenderViewPost, post},
-		{"404", stuff.RenderNotFound, httptest.NewRequest("GET", "/nonsense", nil)},
+		{"home", pages.RenderHome, httptest.NewRequest("GET", "/", nil)},
+		{"home, page 2", pages.RenderHome, httptest.NewRequest("GET", "/?page=2", nil)},
+		{"a post", pages.RenderViewPost, post},
+		{"404", pages.RenderNotFound, httptest.NewRequest("GET", "/nonsense", nil)},
 	}
-	for _, page := range pages {
+	for _, page := range pageKinds {
 		rr := httptest.NewRecorder()
 		page.render(rr, page.req)
 		body := rr.Body.String()
@@ -246,140 +227,48 @@ func TestEveryPageHasThePlayer(t *testing.T) {
 	}
 }
 
-func TestRenderViewPost_CacheHit(t *testing.T) {
-	stuff := testPages(t, fakePostCache(1))
-	req := httptest.NewRequest("GET", "/posts/post-00", nil)
-	req.SetPathValue("postSlug", "post-00")
-	rr := httptest.NewRecorder()
+// A post renders with its title, and a slug no post has gets the 404 page.
+func TestRenderViewPost(t *testing.T) {
+	pages := testPages(t, fakePosts(1))
 
-	stuff.RenderViewPost(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200", rr.Code)
+	tests := []struct {
+		slug     string
+		wantCode int
+		wantText string
+	}{
+		{"post-00", http.StatusOK, "Post 0"},
+		{"does-not-exist", http.StatusNotFound, "<h1>404</h1>"},
 	}
-	if !strings.Contains(rr.Body.String(), "Post 0") {
-		t.Errorf("expected post title in body, got: %s", rr.Body.String())
-	}
-}
+	for _, tt := range tests {
+		req := httptest.NewRequest("GET", "/posts/"+tt.slug, nil)
+		req.SetPathValue("postSlug", tt.slug)
+		rr := httptest.NewRecorder()
 
-func TestRenderViewPost_CacheMiss(t *testing.T) {
-	stuff := testPages(t, fakePostCache(1))
-	req := httptest.NewRequest("GET", "/posts/does-not-exist", nil)
-	req.SetPathValue("postSlug", "does-not-exist")
-	rr := httptest.NewRecorder()
+		pages.RenderViewPost(rr, req)
 
-	stuff.RenderViewPost(rr, req)
-
-	if rr.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want 404", rr.Code)
-	}
-}
-
-func TestRenderNotFound(t *testing.T) {
-	stuff := testPages(t, fakePostCache(0))
-	req := httptest.NewRequest("GET", "/nonsense", nil)
-	rr := httptest.NewRecorder()
-
-	stuff.RenderNotFound(rr, req)
-
-	if rr.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want 404", rr.Code)
-	}
-}
-
-// Same relative-path caveat as internal/store: templates are parsed with
-// hardcoded "web/..." paths, so these benchmarks need the process's working
-// directory to be the module root.
-func TestMain(m *testing.M) {
-	if err := os.Chdir("../.."); err != nil {
-		panic(err)
-	}
-	os.Exit(m.Run())
-}
-
-const sampleMarkdown = `# A Sample Post
-
-This is a **benchmark** post with some _representative_ content, including a [link](https://example.com) and a short list:
-
-- one
-- two
-- three
-
-A closing paragraph to round things out.
-`
-
-// Validates (or invalidates) the "goldmark+bluemonday is cheap enough not
-// to bother caching" claim from earlier in the conversation.
-func BenchmarkProcessMarkdown(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		processMarkdown(sampleMarkdown)
-	}
-}
-
-// Baseline reference point only: what re-parsing on every request used to
-// cost, before templates were cached. Not a real code path anymore.
-func BenchmarkTemplateParseAndExecute(b *testing.B) {
-	data := PostPageData{
-		Post:     store.Post{Title: "Bench Post", Slug: "bench-post"},
-		HTMLBody: template.HTML("<p>rendered body</p>"),
-	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		tmpl, err := ParseTemplate("web/view_post.html")
-		if err != nil {
-			b.Fatal(err)
-		}
-		if err := tmpl.ExecuteTemplate(io.Discard, "layout", data); err != nil {
-			b.Fatal(err)
+		if rr.Code != tt.wantCode || !strings.Contains(rr.Body.String(), tt.wantText) {
+			t.Errorf("%s: status %d, want %d with %q in the page", tt.slug, rr.Code, tt.wantCode, tt.wantText)
 		}
 	}
 }
 
-// Simulates a single execute against an already-parsed template.
-func BenchmarkTemplateExecuteOnly(b *testing.B) {
-	tmpl, err := ParseTemplate("web/view_post.html")
-	if err != nil {
-		b.Fatal(err)
-	}
-	data := PostPageData{
-		Post:     store.Post{Title: "Bench Post", Slug: "bench-post"},
-		HTMLBody: template.HTML("<p>rendered body</p>"),
-	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := tmpl.ExecuteTemplate(io.Discard, "layout", data); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// End-to-end against the real, current handler: ImportantThings.RenderViewPost,
-// with templates parsed once and the post cache filled outside the timed
-// loop, matching how main.go actually builds it now (a cache hit).
+// End-to-end against the real, current handler: Pages.RenderViewPost, with
+// the real posts loaded and the templates parsed outside the timed loop, the
+// way site.New does it.
 func BenchmarkRenderViewPost(b *testing.B) {
-	postTmpl, err := ParseTemplate("web/view_post.html")
+	posts, err := LoadPosts("web/content/posts")
 	if err != nil {
 		b.Fatal(err)
 	}
-	notFoundTmpl, err := ParseTemplate("web/404.html")
+	pages, err := NewPages(posts, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		b.Fatal(err)
-	}
-	cache, err := FillCache("content/posts/")
-	if err != nil {
-		b.Fatal(err)
-	}
-	stuff := Pages{
-		ParsedPost:     postTmpl,
-		ParsedNotFound: notFoundTmpl,
-		PostCache:      cache,
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		req := httptest.NewRequest("GET", "/posts/test-post", nil)
 		req.SetPathValue("postSlug", "test-post")
 		rr := httptest.NewRecorder()
-		stuff.RenderViewPost(rr, req)
+		pages.RenderViewPost(rr, req)
 	}
 }

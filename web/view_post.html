@@ -1,8 +1,9 @@
+{{define "title"}}{{.Post.Title}} · Radio Barry{{end}}
 {{define "content"}}
 <article class="post-detail">
     <header>
         <h1>{{.Post.Title}}</h1>
-        <time>{{.Post.CreatedAt.Format "January 02, 2006"}}</time>
+        <time datetime="{{.Post.CreatedAt.Format "2006-01-02"}}">{{.Post.CreatedAt.Format "January 02, 2006"}}</time>
     </header>
         
 

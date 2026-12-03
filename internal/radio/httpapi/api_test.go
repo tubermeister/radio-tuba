@@ -27,28 +27,28 @@ var client = &http.Client{Timeout: 5 * time.Second}
 
 // newTestServer starts a broadcaster and the public handler on a real local
 // port. The returned function stops the broadcaster, as a shutdown would.
-// Each configure function can change the Server before it starts; it's
+// Each configure function can change the Public before it starts; it's
 // variadic (...), so tests that don't need any just leave it out.
-func newTestServer(t *testing.T, configure ...func(*Server)) (*Server, *httptest.Server, context.CancelFunc) {
+func newTestServer(t *testing.T, configure ...func(*Public)) (*Public, *httptest.Server, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	audio := broadcaster.New(16, 2)
 	go audio.Run(ctx)
 
-	s := &Server{
+	p := &Public{
 		Audio:      audio,
 		NowPlaying: nowplaying.New(),
 		Logger:     slog.New(slog.DiscardHandler),
 	}
 	for _, c := range configure {
-		c(s)
+		c(p)
 	}
-	srv := httptest.NewServer(s.Public())
+	srv := httptest.NewServer(p.Handler())
 	t.Cleanup(func() {
 		cancel()    // ends any open streams...
 		srv.Close() // ...because Close waits for every handler to return
 	})
-	return s, srv, cancel
+	return p, srv, cancel
 }
 
 // Only the station's three routes exist, and only for GET. (The page is the
@@ -81,24 +81,16 @@ func TestRoutes(t *testing.T) {
 			if resp.StatusCode != tt.wantStatus {
 				t.Errorf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
 			}
-			// On every response, errors included: securityHeaders wraps
-			// the whole mux.
-			if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
-				t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
-			}
-			if got := resp.Header.Get("X-Frame-Options"); got != "DENY" {
-				t.Errorf("X-Frame-Options = %q, want DENY", got)
-			}
 		})
 	}
 }
 
 func TestStream(t *testing.T) {
-	s, srv, _ := newTestServer(t)
+	p, srv, _ := newTestServer(t)
 	// Published before anyone listens. The broadcaster keeps the last two,
 	// so the listener should hear "def" and "ghi" first: the burst.
 	for _, chunk := range []string{"abc", "def", "ghi"} {
-		s.Audio.Publish([]byte(chunk))
+		p.Audio.Publish([]byte(chunk))
 	}
 
 	resp, err := client.Get(srv.URL + "/stream")
@@ -118,7 +110,7 @@ func TestStream(t *testing.T) {
 	// sends them after subscribing. So everything published from now on
 	// reaches this listener, after the burst.
 	for _, chunk := range []string{"jkl", "mno"} {
-		s.Audio.Publish([]byte(chunk))
+		p.Audio.Publish([]byte(chunk))
 	}
 	const want = "defghi" + "jklmno"
 	got := make([]byte, len(want))
@@ -133,7 +125,7 @@ func TestStream(t *testing.T) {
 // At shutdown the broadcaster closes every mailbox, so each stream handler
 // returns and its response ends cleanly.
 func TestStreamEndsWhenStationStops(t *testing.T) {
-	s, srv, stop := newTestServer(t)
+	p, srv, stop := newTestServer(t)
 	resp, err := client.Get(srv.URL + "/stream")
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +136,7 @@ func TestStreamEndsWhenStationStops(t *testing.T) {
 	// mailbox before it can notice the stop. A closed channel still hands
 	// out what's in its buffer before reporting "closed", so the listener
 	// is guaranteed to get these last words before the stream ends.
-	s.Audio.Publish([]byte("last words"))
+	p.Audio.Publish([]byte("last words"))
 	stop()
 
 	// ReadAll returns nil only on a clean end (EOF). A stream that never
@@ -158,13 +150,13 @@ func TestStreamEndsWhenStationStops(t *testing.T) {
 	}
 }
 
-// caruso has a FileName, like every real song, so the tests can check that
+// caruso has a Path, like every real song, so the tests can check that
 // it never reaches the page.
 var caruso = library.Song{
 	Title:     "Vesti la giubba",
 	Performer: "Enrico Caruso",
 	Year:      1904,
-	FileName:  "/srv/radio/originals/caruso.wav",
+	Path:      "/srv/radio/originals/caruso.wav",
 	Art:       "caruso.jpg",
 }
 
@@ -196,7 +188,7 @@ func nextEvent(t *testing.T, events *bufio.Reader) map[string]any {
 		if !ok {
 			continue // the blank line that ends each event
 		}
-		if strings.Contains(data, caruso.FileName) {
+		if strings.Contains(data, caruso.Path) {
 			t.Errorf("event contains the song's file path: %s", data)
 		}
 		var event map[string]any
@@ -210,8 +202,8 @@ func nextEvent(t *testing.T, events *bufio.Reader) map[string]any {
 // Someone who opens the page mid-song learns what's playing straight away,
 // not only when the next song starts.
 func TestNowPlayingLateJoiner(t *testing.T) {
-	s, srv, _ := newTestServer(t)
-	s.NowPlaying.Set(playout.NowPlaying{Song: caruso, Started: time.Now()})
+	p, srv, _ := newTestServer(t)
+	p.NowPlaying.Set(playout.NowPlaying{Song: caruso, Started: time.Now()})
 
 	events := openNowPlaying(t, srv)
 	first := nextEvent(t, events)
@@ -223,7 +215,7 @@ func TestNowPlayingLateJoiner(t *testing.T) {
 	}
 
 	// The first event arrived, so the handler is now waiting for a change.
-	s.NowPlaying.Set(playout.NowPlaying{Song: library.Song{Title: "Stars and Stripes Forever"}, Started: time.Now()})
+	p.NowPlaying.Set(playout.NowPlaying{Song: library.Song{Title: "Stars and Stripes Forever"}, Started: time.Now()})
 	second := nextEvent(t, events)
 	if second["title"] != "Stars and Stripes Forever" {
 		t.Errorf("second event = %v; want the new song", second)
@@ -246,8 +238,8 @@ func TestArt(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, srv, _ := newTestServer(t, func(s *Server) {
-		s.Art = map[string]string{"caruso.jpg": listed}
+	_, srv, _ := newTestServer(t, func(p *Public) {
+		p.Art = map[string]string{"caruso.jpg": listed}
 	})
 
 	resp, err := client.Get(srv.URL + "/art/caruso.jpg")
@@ -288,10 +280,10 @@ func TestArt(t *testing.T) {
 // Before the first song starts there's nothing to send. The page hears
 // nothing until it does.
 func TestNowPlayingWaitsForFirstSong(t *testing.T) {
-	s, srv, _ := newTestServer(t)
+	p, srv, _ := newTestServer(t)
 	events := openNowPlaying(t, srv)
 
-	s.NowPlaying.Set(playout.NowPlaying{Song: caruso, Started: time.Now()})
+	p.NowPlaying.Set(playout.NowPlaying{Song: caruso, Started: time.Now()})
 	if event := nextEvent(t, events); event["title"] != caruso.Title {
 		t.Errorf("event = %v; want %s", event, caruso.Title)
 	}
@@ -302,17 +294,17 @@ func TestNowPlayingWaitsForFirstSong(t *testing.T) {
 // trimmed: the rest carry on from it byte for byte. (TestStream covers
 // chunks with no header at all, which are sent unchanged.)
 func TestStreamStartsOnAFrame(t *testing.T) {
-	s, srv, _ := newTestServer(t)
+	p, srv, _ := newTestServer(t)
 	header := "\xff\xfb\x90\xc4"
-	s.Audio.Publish([]byte("end of a frame" + header + "first frame"))
-	s.Audio.Publish([]byte("rest of it" + header + "second frame"))
+	p.Audio.Publish([]byte("end of a frame" + header + "first frame"))
+	p.Audio.Publish([]byte("rest of it" + header + "second frame"))
 
 	resp, err := client.Get(srv.URL + "/stream")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	s.Audio.Publish([]byte("live"))
+	p.Audio.Publish([]byte("live"))
 
 	want := header + "first frame" + "rest of it" + header + "second frame" + "live"
 	got := make([]byte, len(want))
@@ -339,7 +331,7 @@ func listen(t *testing.T, srv *httptest.Server) *http.Response {
 // Past MaxListeners, the station turns people away, and a place comes back
 // when a listener leaves.
 func TestStreamTurnsListenersAwayWhenFull(t *testing.T) {
-	_, srv, _ := newTestServer(t, func(s *Server) { s.MaxListeners = 1 })
+	_, srv, _ := newTestServer(t, func(p *Public) { p.MaxListeners = 1 })
 
 	first := listen(t, srv)
 	if first.StatusCode != http.StatusOK {

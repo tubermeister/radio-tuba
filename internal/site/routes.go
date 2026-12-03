@@ -16,9 +16,9 @@ func routes(pages blog.Pages, feed []byte, radio http.Handler) *http.ServeMux {
 	mux.HandleFunc("GET /posts/{postSlug}", pages.RenderViewPost)
 	mux.HandleFunc("GET /feed.xml", blog.FeedHandler(feed))
 
-	// The radio's stream and now-playing events, under /radio/. StripPrefix
-	// takes "/radio" off the path first, so the radio sees "/stream" and
-	// doesn't need to know where on the site it lives.
+	// The radio's stream and now-playing events, under /radio/
+	// StripPrefix takes "/radio" off the path first so the radio sees "/stream" and
+	// doesn't need to know where on the site it lives
 	mux.Handle("/radio/", http.StripPrefix("/radio", radio))
 	mux.HandleFunc("/", pages.RenderNotFound)
 

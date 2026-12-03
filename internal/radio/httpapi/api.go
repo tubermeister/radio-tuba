@@ -31,9 +31,9 @@ const (
 	retryAfter = "60"
 )
 
-// Server holds what the handlers need. Fill in its fields, then hand
-// Public() to an http.Server.
-type Server struct {
+// Public holds what the station's public handlers need. Fill in its
+// fields, then hand Handler() to an http.Server.
+type Public struct {
 	Audio      *broadcaster.AudioBroadcaster
 	NowPlaying *nowplaying.Board
 	Logger     *slog.Logger
@@ -51,7 +51,7 @@ type Server struct {
 
 	// slots holds one value for each stream playing: a semaphore. A stream
 	// can only start if there's room to put a value in. It's nil when
-	// there's no limit. Made by Public.
+	// there's no limit. Made by Handler.
 	slots chan struct{}
 }
 
@@ -61,87 +61,86 @@ type Server struct {
 type onAir struct {
 	Title     string    `json:"title"`
 	Performer string    `json:"performer"`
-	Year      int       `json:"year"`
-	Source    string    `json:"source"` // where the recording came from
+	Year      int       `json:"year,omitempty"` // left out for a note from the host
+	Source    string    `json:"source"`         // where the recording came from
 	Started   time.Time `json:"started"`
 	// The label photo's name, for /art/{name}. Left out if there isn't one.
 	Art string `json:"art,omitempty"`
 }
 
-// Public returns the handler for the station's routes: /stream,
+// Handler returns the handler for the station's routes: /stream,
 // /now-playing and /art/{name}. Any other path is a 404. It doesn't know
 // where on the site it's mounted: the blog takes its prefix off the path
-// before passing requests on.
-func (s *Server) Public() http.Handler {
-	if s.Logger == nil {
-		s.Logger = slog.Default() // calling Info on a nil *slog.Logger panics
+// before passing requests on. Security headers are the site's job too: it
+// sets them on everything it serves, the radio included.
+func (p *Public) Handler() http.Handler {
+	if p.Logger == nil {
+		p.Logger = slog.Default() // calling Info on a nil *slog.Logger panics
 	}
-	// Made here, once, before any request can arrive. The struct{} values
-	// take no memory: only how many there are matters.
-	if s.MaxListeners > 0 {
-		s.slots = make(chan struct{}, s.MaxListeners)
+	// made here before any request can arrive
+	if p.MaxListeners > 0 {
+		p.slots = make(chan struct{}, p.MaxListeners)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /stream", s.stream)
-	mux.HandleFunc("GET /now-playing", s.nowPlaying)
-	mux.HandleFunc("GET /art/{name}", s.art)
-	return securityHeaders(mux)
+	mux.HandleFunc("GET /stream", p.stream)
+	mux.HandleFunc("GET /now-playing", p.nowPlaying)
+	mux.HandleFunc("GET /art/{name}", p.art)
+	return mux
 }
 
 // art serves one record label photo. The name from the URL is only ever
-// looked up in s.Art, never used as a path itself, so a request for
+// looked up in p.Art, never used as a path itself, so a request for
 // "../../.env" just isn't found.
-func (s *Server) art(w http.ResponseWriter, r *http.Request) {
-	path, ok := s.Art[r.PathValue("name")]
+func (p *Public) art(w http.ResponseWriter, r *http.Request) {
+	path, ok := p.Art[r.PathValue("name")]
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	// A photo never changes under the same name, so browsers may keep it for
-	// a day without asking again. It comes round every few songs.
+	// a photo never changes under the same name, so browsers may keep it for
+	// a day without asking again
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.ServeFile(w, r, path)
 }
 
 // stream sends the live MP3 stream to one listener until they hang up, fall
 // too far behind, or the station shuts down.
-func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
-	// Take a place before doing anything else. A refusal has to go out
-	// before any other header (once the headers are sent, the status is
-	// fixed at 200), and a listener who's turned away should never reach
-	// the broadcaster.
-	//
-	// The nil check matters: sending on a nil channel blocks forever, so in
-	// a select it would always fall through to default, and with no limit
-	// set, everyone would be turned away.
-	if s.slots != nil {
+func (p *Public) stream(w http.ResponseWriter, r *http.Request) {
+	if refuseHead(w, r) {
+		return
+	}
+	// once headers are set the status is fixed so have to do this before anyything else
+	// sending on nil blocks forever, but Handler() should have made it already
+	if p.slots != nil {
 		select {
-		case s.slots <- struct{}{}:
-			// Deferred, so the place is given back however this handler
-			// ends. One missed path would lose a place for good, and the
-			// station would slowly fill up with listeners who aren't there.
-			defer func() { <-s.slots }()
+		// with default so try but don't wait
+		case p.slots <- struct{}{}:
+			// if there's space then add a struct that represents a listener
+			// but also defer the place being given back so the station doesn't fill up
+			// with ghosts
+
+			defer func() { <-p.slots }()
 		default:
-			s.Logger.Warn("station full, listener turned away", "remote", r.RemoteAddr, "max", s.MaxListeners)
+			p.Logger.Warn("station full, listener turned away", "remote", r.RemoteAddr, "max", p.MaxListeners)
 			w.Header().Set("Retry-After", retryAfter)
 			http.Error(w, "The station is full. Please try again in a minute.", http.StatusServiceUnavailable)
 			return
 		}
 	}
 
-	chunks, leave := s.Audio.Subscribe()
-	// Deferred, so it runs however the loop below ends.
+	chunks, leave := p.Audio.Subscribe()
+	// again defer so that the listener leaves no matter what
 	defer leave()
-	s.Logger.Info("listener joined", "remote", r.RemoteAddr)
-	defer s.Logger.Info("listener left", "remote", r.RemoteAddr)
+	p.Logger.Info("listener joined", "remote", r.RemoteAddr)
+	defer p.Logger.Info("listener left", "remote", r.RemoteAddr)
 
 	w.Header().Set("Content-Type", "audio/mpeg")
-	w.Header().Set("Cache-Control", "no-store") // live: never cache
+	w.Header().Set("Cache-Control", "no-store") // live, never cache
 	rc := http.NewResponseController(w)
 
-	// Send the headers now rather than with the first chunk, so the
-	// listener's player knows straight away that it's connected. Writing
-	// no bytes still sends them.
+	// send the headers now rather than with the first chunk, so the
+	// listener's player knows straight away that it's connected
+	// writing no bytes still sends them.
 	if err := writeAndFlush(rc, w, nil); err != nil {
 		return
 	}
@@ -155,20 +154,18 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 			}
 			if first {
 				first = false
-				// The first chunk almost always starts partway through an
+				// first chunk almost always starts partway through an
 				// MP3 frame, and players are slow to recognise a stream
-				// that does: Chrome waits for 128 KiB, about 5 seconds
-				// here. So start this listener at the first frame header.
-				// Every later chunk carries on exactly where the one before
-				// it ended, so only the first needs this. If there's no
-				// header (a song's short last chunk, say), send the chunk
-				// unchanged: a slow start beats no start.
+				// that does
+				// so start the listener at the first frame header then everything
+				// else from now on don't bother
+
 				if i := audio.FirstFrame(chunk); i > 0 {
 					chunk = chunk[i:]
 				}
 			}
 			if err := writeAndFlush(rc, w, chunk); err != nil {
-				return // they hung up, or their connection stalled
+				return // they hung up or their connection stalled
 			}
 		case <-r.Context().Done():
 			return // they hung up between chunks
@@ -180,7 +177,10 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 // "data:" line of JSON straight away, then another each time the song
 // changes. The browser's EventSource reads them, and reconnects by itself
 // if the connection drops.
-func (s *Server) nowPlaying(w http.ResponseWriter, r *http.Request) {
+func (p *Public) nowPlaying(w http.ResponseWriter, r *http.Request) {
+	if refuseHead(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	rc := http.NewResponseController(w)
@@ -192,8 +192,8 @@ func (s *Server) nowPlaying(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 
 	for {
-		np, changed := s.NowPlaying.Get()
-		// Started is zero until the first song begins: nothing to say yet.
+		np, changed := p.NowPlaying.Get()
+		// started is zero until the first song begins: nothing to say yet
 		if !np.Started.IsZero() {
 			data, err := json.Marshal(onAir{
 				Title:     np.Song.Title,
@@ -204,10 +204,10 @@ func (s *Server) nowPlaying(w http.ResponseWriter, r *http.Request) {
 				Art:       np.Song.Art,
 			})
 			if err != nil {
-				s.Logger.Error("encoding now playing", "error", err)
+				p.Logger.Error("encoding now playing", "error", err)
 				return
 			}
-			// An event is "data: " and the message, ended by a blank line.
+			// an event is "data: " and the message, ended by a blank line
 			if err := writeAndFlush(rc, w, fmt.Appendf(nil, "data: %s\n\n", data)); err != nil {
 				return
 			}
@@ -215,21 +215,35 @@ func (s *Server) nowPlaying(w http.ResponseWriter, r *http.Request) {
 
 		select {
 		case <-changed:
-			// A new song: go round again and send it.
+			// a new song, go round again and send it
 		case <-ticker.C:
-			// Quiet for a while: go round and send the same song again.
-			// The page just shows it again, and the connection stays open.
+			// quiet for a while, go round and send the same song again
+			// page just shows it again, and the connection stays open
 		case <-r.Context().Done():
 			return // they left, or the station is shutting down
 		}
 	}
 }
 
+// refuseHead turns away a HEAD request, and reports whether it did. The
+// router sends HEAD to GET routes, and for a HEAD the server throws away
+// everything written instead of sending it, so writes never block. Neither
+// the write deadline nor the broadcaster would ever end it: it would last
+// as long as the connection, on /stream holding a listener's place.
+func refuseHead(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodHead {
+		return false
+	}
+	// a 405 has to say which methods are allowed
+	w.Header().Set("Allow", http.MethodGet)
+	w.WriteHeader(http.StatusMethodNotAllowed)
+	return true
+}
+
 // writeAndFlush writes data to one listener and sends it on its way.
 func writeAndFlush(rc *http.ResponseController, w io.Writer, data []byte) error {
-	// The server's WriteTimeout counts from the start of the response, so on
-	// its own it would end every stream after 15 seconds. Moving the
-	// deadline before each write makes it a limit on each write instead.
+	// have to move the deadline else would get cut off after 15 seconds
+
 	if err := rc.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
 		return err
 	}
@@ -237,19 +251,15 @@ func writeAndFlush(rc *http.ResponseController, w io.Writer, data []byte) error 
 		return err
 	}
 	// Go buffers what a handler writes, and sends it when the buffer fills
-	// or the handler returns. A stream never returns, so send it now.
-	return rc.Flush()
-}
+	// or the handler returns. A stream never returns, so send it now
 
-// securityHeaders wraps a handler, adding headers that tell browsers to be
-// stricter with everything it serves.
-func securityHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Trust the Content-Type we send; never guess from the contents.
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		// Don't let other sites show these pages inside a frame of their
-		// own, where they could trick people into clicking (clickjacking).
-		w.Header().Set("X-Frame-Options", "DENY")
-		next.ServeHTTP(w, r)
-	})
+	err := rc.Flush()
+	if err != nil {
+		return err
+	}
+	err = rc.SetWriteDeadline(time.Time{})
+	if err != nil {
+		return err
+	}
+	return nil
 }

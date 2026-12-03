@@ -8,11 +8,9 @@ import (
 )
 
 // Board holds the song on air now, and tells anyone watching when it changes
-
-// This works differently from the audio broadcaster because we don't care
+// This works differently from the audio broadcaster because it doesn't matter
 // if a page misses a song change, only the newest song matters. We don't
 // need to drop anybody
-
 type Board struct {
 	mu      sync.Mutex // playout sets it and http handlers read it so has to be guarded
 	current playout.NowPlaying
@@ -31,10 +29,10 @@ func (b *Board) Set(np playout.NowPlaying) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.current = np
-	// Closing a channel wakes every goroutine waiting on it at once, however
-	// many there are. A send would wake only one.
+	// nifty in that closing a channel wakes every goroutine waiting on it at once, however
+	// many there are. A send would wake only one. so it's closed here
 	close(b.changed)
-	// A closed channel stays closed, so the next change needs a fresh one.
+	// a closed channel stays closed, so the next change needs a fresh one
 	b.changed = make(chan struct{})
 }
 
@@ -43,7 +41,6 @@ func (b *Board) Set(np playout.NowPlaying) {
 func (b *Board) Get() (playout.NowPlaying, <-chan struct{}) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	// Both read under one lock, so they always match: the channel is the
-	// one that closes when *this* song is replaced, never a later one.
+	// reading both under a lock so they always match
 	return b.current, b.changed
 }

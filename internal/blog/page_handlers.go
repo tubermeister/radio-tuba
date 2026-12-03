@@ -5,37 +5,66 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
-	"radio-tuba/internal/store"
 	"slices"
 	"strconv"
 	"strings"
 )
 
 const (
-	BlogsPerPage = 5
+	PostsPerPage = 5
 )
 
 type PostPageData struct {
-	Post     store.Post
+	Post     Post
 	HTMLBody template.HTML
 }
 
 type IndexPageData struct {
-	Posts    []store.Post
+	Posts    []PostPageData
 	PrevPage int
 	NextPage int
 }
 
 type Pages struct {
-	ParsedIndex    *template.Template
-	ParsedPost     *template.Template
-	ParsedNotFound *template.Template
+	indexTemplate    *template.Template
+	postTemplate     *template.Template
+	notFoundTemplate *template.Template
+	logger           *slog.Logger
 
-	Logger    *slog.Logger
-	PostCache map[string]PostPageData
+	posts []PostPageData
 }
 
-// Render home renders the home page, the list of posts (5 a page) with
+// NewPages parses the page templates and puts posts in the home page's
+// order, ready to serve.
+func NewPages(posts []PostPageData, logger *slog.Logger) (Pages, error) {
+	indexTmpl, err := parseTemplate("web/index.html")
+	if err != nil {
+		return Pages{}, err
+	}
+	postTmpl, err := parseTemplate("web/view_post.html")
+	if err != nil {
+		return Pages{}, err
+	}
+	notFoundTmpl, err := parseTemplate("web/404.html")
+	if err != nil {
+		return Pages{}, err
+	}
+
+	posts = slices.Clone(posts)
+	slices.SortFunc(posts, func(a, b PostPageData) int {
+		return comparePosts(a.Post, b.Post)
+	})
+
+	return Pages{
+		indexTemplate:    indexTmpl,
+		postTemplate:     postTmpl,
+		notFoundTemplate: notFoundTmpl,
+		logger:           logger,
+		posts:            posts,
+	}, nil
+}
+
+// RenderHome renders the home page, the list of posts (5 a page) with
 // links to the pages either side. Any page past the last page is a 404.
 func (p Pages) RenderHome(w http.ResponseWriter, r *http.Request) {
 
@@ -46,19 +75,9 @@ func (p Pages) RenderHome(w http.ResponseWriter, r *http.Request) {
 		page = n
 	}
 
-	allPosts := make([]store.Post, 0, len(p.PostCache))
-	for _, pageData := range p.PostCache {
-		allPosts = append(allPosts, pageData.Post)
-	}
-
-	// Sort before choosing this page's posts: a map hands back its values in
-	// a different order every time.
-	slices.SortFunc(allPosts, comparePosts)
-
-	// How many pages the posts fill. Integer division rounds down, so adding
-	// perPage-1 first makes it round up. An
-	// empty blog still has a page 1, to say there are no posts.
-	lastPage := max(1, (len(allPosts)+BlogsPerPage-1)/BlogsPerPage)
+	// integer division rounds down, so adding PostsPerPage-1 first makes it round up
+	// an empty blog still has a page 1 to say there are no posts
+	lastPage := max(1, (len(p.posts)+PostsPerPage-1)/PostsPerPage)
 
 	// user input so we should vet here
 	if page > lastPage {
@@ -66,22 +85,22 @@ func (p Pages) RenderHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	start := (page - 1) * BlogsPerPage // now at most len(allPosts)
-	end := min(start+BlogsPerPage, len(allPosts))
+	start := (page - 1) * PostsPerPage // now at most len(p.posts)
+	end := min(start+PostsPerPage, len(p.posts))
 
 	nextPage := page + 1
 	if page == lastPage {
 		nextPage = 0 // nothing older
 	}
 
-	err := p.ParsedIndex.ExecuteTemplate(w, "layout", IndexPageData{
-		Posts:    allPosts[start:end],
+	err := p.indexTemplate.ExecuteTemplate(w, "layout", IndexPageData{
+		Posts:    p.posts[start:end],
 		PrevPage: page - 1,
 		NextPage: nextPage,
 	})
 
 	if err != nil {
-		p.Logger.Error("error rending home page", "error:", err.Error(), "path:", r.URL.Path)
+		p.logger.Error("error rendering home page", "error", err, "path", r.URL.Path)
 
 		http.Error(w, "error rendering home page", http.StatusInternalServerError)
 		return
@@ -91,7 +110,7 @@ func (p Pages) RenderHome(w http.ResponseWriter, r *http.Request) {
 // comparePosts puts the list of posts in order: pinned posts first, then
 // newest first. Posts from the same moment are ordered by slug, so the order
 // is the same on every request.
-func comparePosts(a, b store.Post) int {
+func comparePosts(a, b Post) int {
 	if a.Pinned != b.Pinned {
 		if a.Pinned {
 			return -1 // a goes first
@@ -105,33 +124,35 @@ func comparePosts(a, b store.Post) int {
 }
 
 func (p Pages) RenderNotFound(w http.ResponseWriter, r *http.Request) {
-	p.Logger.Info("method:", r.Method, r.URL.Path)
+	// use debug so log doesn't get overrun with bots chancing their luck on non-existent addresses
+	p.logger.Debug("page not found", "method", r.Method, "path", r.URL.Path)
 
 	w.WriteHeader(http.StatusNotFound)
 
-	err := p.ParsedNotFound.ExecuteTemplate(w, "layout", nil)
+	err := p.notFoundTemplate.ExecuteTemplate(w, "layout", nil)
 	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-
-		return
+		p.logger.Error("error rendering error (404) page, not sure what's up", "error", err, "path", r.URL.Path)
 	}
 }
 
+// RenderViewPost renders the post whose slug is in the URL, or the 404 page
+// if there's no such post.
 func (p Pages) RenderViewPost(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("postSlug")
 
-	postIDStr := r.PathValue("postSlug")
-
-	if post, ok := p.PostCache[postIDStr]; ok {
-		err := p.ParsedPost.ExecuteTemplate(w, "layout", post)
-		if err != nil {
-			p.Logger.Error("error rending view post", "error:", err.Error(), "path:", r.URL.Path)
-			http.Error(w, "couldn't render post", http.StatusInternalServerError)
-			return
-		}
-	} else {
-
+	// get the post's position in p.posts, or -1 if no post
+	// has this slug
+	i := slices.IndexFunc(p.posts, func(post PostPageData) bool {
+		return post.Post.Slug == slug
+	})
+	if i == -1 {
 		p.RenderNotFound(w, r)
-
+		return
 	}
 
+	err := p.postTemplate.ExecuteTemplate(w, "layout", p.posts[i])
+	if err != nil {
+		p.logger.Error("error rendering post", "error", err, "path", r.URL.Path)
+		http.Error(w, "couldn't render post", http.StatusInternalServerError)
+	}
 }

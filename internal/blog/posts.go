@@ -1,4 +1,4 @@
-package store
+package blog
 
 import (
 	"encoding/json"
@@ -17,23 +17,21 @@ type Post struct {
 	Body      string
 }
 
-// function to get a specific post
-func GetPost(slug, dir string) (Post, error) {
+// readPost reads one post, dir/slug.md: JSON front matter between two ---
+// lines, then the Markdown body.
+func readPost(slug, dir string) (Post, error) {
 
 	var post Post
 	post.Slug = slug
-	var fileName strings.Builder
 
-	fileName.WriteString(dir)
-	fileName.WriteString(slug)
-	fileName.WriteString(".md")
-
-	file, err := os.ReadFile(fileName.String())
+	// join puts exactly one separator between the folder and the file name,
+	// whether or not dir already ends in one.
+	data, err := os.ReadFile(filepath.Join(dir, slug+".md"))
 	if err != nil {
 		return Post{}, err
 	}
 
-	text := string(file)
+	text := string(data)
 
 	// we're hardcoding the md files to have metadata at the start, if there's an error here you should
 	// check the formatting. Bit janky but as is only me can just adhere to convention.
@@ -52,9 +50,9 @@ func GetPost(slug, dir string) (Post, error) {
 
 }
 
-// function to get all the posts and send the titles to the index page
-func GetPosts(dir string) ([]Post, error) {
-	fileCatcher := []Post{}
+// readPosts reads every .md file in dir as a post, and skips other files.
+func readPosts(dir string) ([]Post, error) {
+	posts := []Post{}
 
 	files, err := os.ReadDir(dir)
 	if err != nil {
@@ -65,20 +63,18 @@ func GetPosts(dir string) ([]Post, error) {
 
 		fileName := file.Name()
 		if strings.HasSuffix(fileName, ".md") {
-			fileNameNoExt := fileName[:len(fileName)-len(filepath.Ext(fileName))]
+			slug := fileName[:len(fileName)-len(filepath.Ext(fileName))]
 
-			post, err := GetPost(fileNameNoExt, dir)
+			post, err := readPost(slug, dir)
 			if err != nil {
-				// Name the file. The JSON decoder's errors don't, and one
-				// broken post stops the blog starting, so the error has to
-				// say where to look. %w keeps the original error inside
-				// this one, for errors.Is and errors.As.
+				// error contains the filename that broke so we can see what went wrong
+
 				return nil, fmt.Errorf("%s: %w", fileName, err)
 			}
-			fileCatcher = append(fileCatcher, post)
+			posts = append(posts, post)
 
 		}
 
 	}
-	return fileCatcher, nil
+	return posts, nil
 }
